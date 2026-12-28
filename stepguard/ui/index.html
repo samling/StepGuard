@@ -81,10 +81,25 @@
   .kpi-val { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
   .kpi-sub { font-size: 12px; color: var(--subtext); margin-top: 4px; font-variant-numeric: tabular-nums; }
 
-  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
   .card h3 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
   .card h3 span.hint { font-size: 11.5px; font-weight: 400; color: var(--subtext); }
+  .hint.legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex: none; }
   svg.chart { width: 100%; height: 180px; display: block; }
+  svg.chart .bar-hit { fill: transparent; cursor: pointer; }
+  .chart-tooltip {
+    position: fixed; z-index: 60; pointer-events: none;
+    background: rgba(17,17,27,0.97); border: 1px solid var(--surface2); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px; color: var(--text); line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45); max-width: min(280px, calc(100vw - 24px));
+  }
+  .chart-tooltip[hidden] { display: none; }
+  .chart-tooltip .tt-time { color: var(--subtext); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+  .chart-tooltip .tt-row { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+  .chart-tooltip .tt-row .tt-val { margin-left: auto; padding-left: 12px; font-weight: 600; }
+  .chart-tooltip .tt-row.tt-total { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; color: var(--subtext); }
 
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
@@ -159,7 +174,20 @@
   .source .path { flex-basis: 100%; max-width: 300px; overflow-wrap: anywhere; color: var(--subtext); }
   .source .version { color: var(--teal); font-size: 11px; }
   .source .badge { text-transform: capitalize; }
-  .source .skill-name { color: var(--mauve); overflow-wrap: anywhere; }
+  .source .skill-name {
+    color: var(--mauve); overflow-wrap: anywhere; font-size: 11.5px;
+    background: rgba(203,166,247,0.14); border: 1px solid rgba(203,166,247,0.28);
+    border-radius: 999px; padding: 1px 7px;
+  }
+  .skill-pill {
+    display: inline-flex; align-items: center; max-width: 100%;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(203,166,247,0.14); border: 1px solid rgba(203,166,247,0.32);
+    color: var(--mauve); font-size: 11.5px; font-weight: 600; line-height: 1.35;
+    white-space: nowrap;
+  }
+  .skill-pill.skill-none { background: transparent; border-color: var(--border); color: var(--subtext); font-weight: 400; }
+  .cell-skills { display: flex; flex-wrap: wrap; gap: 4px; }
   .btn.assign { margin: 4px 0; padding: 3px 8px; font-size: 12px; color: var(--blue); white-space: nowrap; }
   #skill-dialog { width: min(430px, 92vw); padding: 20px; background: var(--surface0); color: var(--text); border: 1px solid var(--border); border-radius: 12px; }
   #skill-dialog::backdrop { background: rgba(0,0,0,.6); }
@@ -186,6 +214,87 @@
   .kv div { background: var(--surface0); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
   .kv .k { font-size: 11px; color: var(--subtext); text-transform: uppercase; }
   .kv .v { font-size: 13px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .mobile-only { display: none; }
+  @media (max-width: 760px) {
+    body > header { position: static; padding: 8px 12px; gap: 8px; }
+    .brand { width: 100%; }
+    nav {
+      order: 2; width: 100%; margin-left: 0; overflow-x: auto;
+      -webkit-overflow-scrolling: touch; scrollbar-width: none; padding-bottom: 2px;
+    }
+    nav::-webkit-scrollbar { display: none; }
+    nav button { white-space: nowrap; flex: none; padding: 8px 12px; min-height: 40px; }
+    .mobile-only { display: inline-flex; order: 3; margin-left: auto; align-items: center; min-height: 40px; }
+    .controls {
+      order: 4; width: 100%; margin-left: 0; display: none;
+      flex-direction: column; align-items: stretch; gap: 8px; padding-top: 4px;
+    }
+    header.mobile-filters-open .controls { display: flex; }
+    .controls .pills { width: 100%; overflow-x: auto; }
+    .controls .pills button { flex: 1 0 auto; padding: 8px 10px; }
+    .controls > select, .controls > input, .controls > .btn, .controls .refresh-controls { width: 100%; }
+    .controls .refresh-controls { flex-wrap: wrap; }
+    .controls .refresh-controls > * { flex: 1 1 auto; }
+    .controls .refresh-controls select { flex: 1 1 120px; width: auto; }
+    #last-updated { text-align: right; }
+    main { padding: 12px 10px 36px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .card { padding: 12px; border-radius: 9px; }
+    .kpi-val { font-size: 20px; }
+    .charts { grid-template-columns: 1fr; gap: 10px; }
+    svg.chart { height: 170px; }
+    .card h3 { flex-wrap: wrap; gap: 4px; }
+    .toolbar { gap: 8px; }
+    .toolbar input[type="search"], .toolbar select, .toolbar .btn, .toolbar > label { min-height: 40px; }
+    #sess-search, #rule-filter, #cache-q, #trace-skill { width: 100%; min-width: 0 !important; }
+    #cache-skill { max-width: none; width: 100%; }
+    .toolbar .export-group { margin-left: 0; width: 100%; flex-wrap: wrap; }
+    .toolbar .export-group select { flex: 0 0 auto; width: auto; }
+    .toolbar .export-group .btn { flex: 1 1 auto; }
+    .split { gap: 10px; }
+    .sess-list { max-height: 42vh; }
+    .sess-item { padding: 12px; }
+    .sess-title { white-space: normal; overflow: visible; }
+    .trunc { max-width: none; overflow: visible; text-overflow: clip; white-space: normal; }
+    .drawer { width: 100vw; border-left: 0; padding: 14px 12px; }
+    .drawer-head h2 { font-size: 15px; }
+    .pager { flex-wrap: wrap; }
+    select, input[type="text"], input[type="search"] { min-height: 38px; }
+    .btn.assign { min-height: 0; }
+    .step-head .right { margin-left: 0; flex-basis: 100%; }
+    .step-card { padding: 10px 12px; }
+    .codebox { font-size: 11px; }
+    .kv { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #skill-dialog { padding: 16px; }
+    #skill-dialog .toolbar { flex-wrap: wrap; }
+    .source .path { max-width: 100%; }
+    .skill-pill { white-space: normal; overflow-wrap: anywhere; }
+
+    /* Tables become stacked cards so no sideways scrolling is needed. */
+    #tab-live table, #rules-wrap table, #cache-table-wrap table, .drawer table { display: block; }
+    #tab-live thead, #rules-wrap thead, #cache-table-wrap thead, .drawer thead { display: none; }
+    #tab-live tbody, #rules-wrap tbody, #cache-table-wrap tbody, .drawer tbody { display: block; }
+    #tab-live tr, #rules-wrap tr, #cache-table-wrap tr, .drawer tr {
+      display: block; border: 1px solid var(--border); border-radius: 8px;
+      margin-bottom: 8px; padding: 8px 10px; background: var(--mantle);
+    }
+    #tab-live td, #rules-wrap td, #cache-table-wrap td, .drawer td {
+      display: flex; gap: 10px; justify-content: space-between; align-items: flex-start;
+      border: 0; padding: 4px 0; text-align: right; word-break: break-word; max-width: none !important;
+    }
+    #tab-live td::before, #rules-wrap td::before, #cache-table-wrap td::before, .drawer td::before {
+      content: attr(data-label); flex: 0 0 38%; text-align: left; color: var(--subtext);
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; font-weight: 600; padding-top: 1px;
+    }
+    #tab-live td[data-label=""]::before, #rules-wrap td[data-label=""]::before,
+    #cache-table-wrap td[data-label=""]::before, .drawer td[data-label=""]::before { display: none; }
+    #tab-live td.empty, #rules-wrap td.empty, #cache-table-wrap td.empty, .drawer td.empty { display: block; text-align: center; }
+    #tab-live td.empty::before, #rules-wrap td.empty::before,
+    #cache-table-wrap td.empty::before, .drawer td.empty::before { content: none; }
+    #tab-live td.num, #rules-wrap td.num, #cache-table-wrap td.num, .drawer td.num { white-space: normal; }
+    #tab-live td .badge, #rules-wrap td .badge { white-space: normal; }
+  }
 </style>
 </head>
 <body>
@@ -201,7 +310,8 @@
     <button data-tab="sessions">Sessions &amp; Traces</button>
     <button data-tab="cache">Cache Inspector</button>
   </nav>
-  <div class="controls">
+  <button class="btn mobile-only" id="btn-mobile-filters" aria-expanded="false" aria-controls="header-controls">Filters</button>
+  <div class="controls" id="header-controls">
     <div class="pills" id="window-pills">
       <button data-win="3600">1h</button>
       <button data-win="21600">6h</button>
@@ -246,11 +356,18 @@
     <div class="kpis" id="kpi-grid"></div>
     <div class="charts">
       <div class="card">
-        <h3>Checks &amp; Refusals <span class="hint">green = pass · red = refused · yellow = overruled</span></h3>
+        <h3>Checks &amp; Refusals <span class="hint legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--green)"></span>Pass</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--red)"></span>Refused</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--yellow)"></span>Overruled</span>
+        </span></h3>
         <svg class="chart" id="chart-counts" viewBox="0 0 600 180"></svg>
       </div>
       <div class="card">
-        <h3>Check Latency (ms) <span class="hint">blue = p50 · peach = p90</span></h3>
+        <h3>Check Latency (ms) <span class="hint legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>p50</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--peach)"></span>p90</span>
+        </span></h3>
         <svg class="chart" id="chart-latency" viewBox="0 0 600 180"></svg>
       </div>
     </div>
@@ -286,11 +403,11 @@
         <table>
           <thead>
             <tr>
-              <th>Time</th><th>Status</th><th>Client</th><th>Model</th><th>Session</th>
+              <th>Time</th><th>Status</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
               <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Hidden tok</th>
             </tr>
           </thead>
-          <tbody id="live-tbody"><tr><td colspan="10" class="empty">Waiting for live checks…</td></tr></tbody>
+          <tbody id="live-tbody"><tr><td colspan="11" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
       <div class="pager" id="live-pager"></div>
@@ -371,6 +488,7 @@
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
       <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
+      <div class="skill-hint" id="cache-skill-note">The <strong>Skill</strong> column names the skill that supplied each instruction. Identical instructions from different skills are cached separately.</div>
       <div class="skill-hint" id="cache-hint"></div>
       <div class="skill-hint" id="legacy-hint" hidden>StepGuard never uses legacy entries for checks. If it sees the instruction again, it classifies it separately with its source. Removing legacy entries keeps current results and trace history.</div>
       <div id="cache-table-wrap"></div>
@@ -394,6 +512,8 @@
     </div>
   </form>
 </dialog>
+
+<div id="chart-tooltip" class="chart-tooltip" role="tooltip" hidden></div>
 
 <!-- TRACE DETAIL DRAWER -->
 <div class="drawer-backdrop" id="drawer-bg">
@@ -610,8 +730,55 @@ function renderKPIs(s) {
     </div>`).join("");
 }
 
+const chartTip = document.getElementById("chart-tooltip");
+let countChartLayout = null;
+let chartTipPinned = false;
+
+function placeChartTip(x, y) {
+  const pad = 12;
+  const rect = chartTip.getBoundingClientRect();
+  let left = x + pad;
+  let top = y + pad;
+  if (left + rect.width > window.innerWidth - 8) left = Math.max(8, x - rect.width - pad);
+  if (top + rect.height > window.innerHeight - 8) top = Math.max(8, y - rect.height - pad);
+  chartTip.style.left = `${left}px`;
+  chartTip.style.top = `${top}px`;
+}
+function showChartTip(html, x, y) {
+  chartTip.innerHTML = html;
+  chartTip.hidden = false;
+  placeChartTip(x, y);
+}
+function hideChartTip() {
+  chartTip.hidden = true;
+}
+function countBucketAt(evt) {
+  if (!countChartLayout) return null;
+  const rect = document.getElementById("chart-counts").getBoundingClientRect();
+  if (!rect.width) return null;
+  const x = ((evt.clientX - rect.left) / rect.width) * 600;
+  const idx = Math.floor((x - countChartLayout.padLeft) / countChartLayout.bw);
+  if (idx < 0 || idx >= countChartLayout.series.length) return null;
+  return countChartLayout.series[idx];
+}
+function countTipHtml(b) {
+  const checks = b.checks || 0;
+  const refused = b.refused || 0;
+  const overruled = b.overruled || 0;
+  const passed = Math.max(0, checks - refused);
+  const refOnly = Math.max(0, refused - overruled);
+  const pct = (n) => checks ? ` (${((n / checks) * 100).toFixed(1)}%)` : "";
+  return `<div class="tt-time">${esc(fmtDateTime(b.ts))}</div>
+    <div class="tt-row"><span class="swatch" style="background:var(--green)"></span>Passed<span class="tt-val">${fmtNum(passed)}${pct(passed)}</span></div>
+    <div class="tt-row"><span class="swatch" style="background:var(--red)"></span>Refused<span class="tt-val">${fmtNum(refOnly)}${pct(refOnly)}</span></div>
+    <div class="tt-row"><span class="swatch" style="background:var(--yellow)"></span>Overruled<span class="tt-val">${fmtNum(overruled)}${pct(overruled)}</span></div>
+    <div class="tt-row tt-total"><span>Total checks</span><span class="tt-val">${fmtNum(checks)}</span></div>`;
+}
+
 function renderCountChart(series) {
   const svg = document.getElementById("chart-counts");
+  countChartLayout = null;
+  hideChartTip();
   if (!series || !series.length) {
     svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="#6c7086" font-size="13">No checks in window</text>`;
     return;
@@ -620,6 +787,7 @@ function renderCountChart(series) {
   const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
   const maxY = Math.max(1, ...series.map((b) => b.checks));
   const bw = iw / series.length;
+  countChartLayout = { series, bw, padLeft: pad.l };
   let out = "";
   for (let i = 0; i <= 4; i++) {
     const y = pad.t + (ih * i) / 4;
@@ -638,14 +806,44 @@ function renderCountChart(series) {
       if (!n) continue;
       const h = (n / maxY) * ih;
       yCur -= h;
-      out += `<rect x="${x}" y="${yCur}" width="${w}" height="${Math.max(1, h)}" rx="1.5" fill="${col}" opacity="0.88"><title>${fmtTime(b.ts)}: ${b.checks} checks, ${b.refused} refused, ${overN} overruled</title></rect>`;
+      out += `<rect x="${x}" y="${yCur}" width="${w}" height="${Math.max(1, h)}" rx="1.5" fill="${col}" opacity="0.88" pointer-events="none"></rect>`;
     }
+    out += `<rect class="bar-hit" x="${pad.l + i * bw}" y="${pad.t}" width="${bw}" height="${ih}" data-bucket="${i}" aria-label="${esc(`${fmtDateTime(b.ts)}: ${b.checks} checks, ${passN} passed, ${refOnly} refused, ${overN} overruled`)}"></rect>`;
     if (i % 6 === 0 || i === series.length - 1) {
       out += `<text x="${x + w / 2}" y="${H - 6}" text-anchor="middle" fill="#6c7086" font-size="10">${fmtTime(b.ts).slice(0, 5)}</text>`;
     }
   });
   svg.innerHTML = out;
 }
+
+const countSvg = document.getElementById("chart-counts");
+countSvg.addEventListener("pointerdown", (evt) => {
+  const b = countBucketAt(evt);
+  if (!b) return;
+  chartTipPinned = evt.pointerType === "touch";
+  showChartTip(countTipHtml(b), evt.clientX, evt.clientY);
+});
+countSvg.addEventListener("pointermove", (evt) => {
+  if (evt.pointerType === "touch" && !chartTipPinned) return;
+  if (chartTipPinned && evt.pointerType === "mouse") return;
+  const b = countBucketAt(evt);
+  if (!b) { if (!chartTipPinned) hideChartTip(); return; }
+  showChartTip(countTipHtml(b), evt.clientX, evt.clientY);
+});
+countSvg.addEventListener("pointerleave", () => {
+  if (!chartTipPinned) hideChartTip();
+});
+countSvg.addEventListener("pointercancel", () => {
+  chartTipPinned = false;
+  hideChartTip();
+});
+document.addEventListener("pointerdown", (evt) => {
+  if (evt.target.closest && evt.target.closest("#chart-counts")) return;
+  chartTipPinned = false;
+  hideChartTip();
+});
+window.addEventListener("scroll", () => { if (!chartTipPinned) hideChartTip(); }, true);
+window.addEventListener("resize", () => { chartTipPinned = false; hideChartTip(); });
 
 function renderLatencyChart(series) {
   const svg = document.getElementById("chart-latency");
@@ -682,7 +880,7 @@ function renderLatencyChart(series) {
   svg.innerHTML = out;
 }
 
-function renderSource(s, inCache = false) {
+function renderSource(s, inCache = false, showSkill = true) {
   const kind = s.source_type || "legacy";
   const role = s.role && s.role !== kind ? ` · ${esc(s.role)}` : "";
   const label = kind !== "legacy" ? kind : inCache
@@ -690,10 +888,32 @@ function renderSource(s, inCache = false) {
     : "Legacy · Unknown source";
   return `<div class="source">
     <span class="badge ${s.skill ? "b-ans" : "b-dim"}" title="${kind === "legacy" ? "Recorded before source tracking" : esc(kind)}">${esc(label)}${role}</span>
-    ${s.skill ? `<strong class="skill-name">Skill: ${esc(s.skill)}</strong>` : ""}
+    ${showSkill && s.skill ? `<strong class="skill-name">Skill: ${esc(s.skill)}</strong>` : ""}
     ${s.version ? `<span class="version mono" title="Version: ${esc(s.version)}">${esc(s.version.slice(0, 8))}</span>` : ""}
     ${s.source_path ? `<span class="mono path">${esc(s.source_path)}</span>` : ""}
   </div>`;
+}
+
+function renderSkillCell(s) {
+  if (!s || !s.skill) {
+    return `<span class="skill-pill skill-none" title="Not supplied by a skill (system, user, or legacy source)">—</span>`;
+  }
+  return `<span class="skill-pill" title="Instruction supplied by skill: ${esc(s.skill)}">${esc(s.skill)}</span>`;
+}
+
+function ruleSkills(obj) {
+  const names = new Set();
+  for (const list of Object.values(obj?.rule_sources || {})) {
+    for (const s of Array.isArray(list) ? list : []) {
+      if (s && s.skill) names.add(s.skill);
+    }
+  }
+  return [...names];
+}
+
+function renderSkillList(names, hideEmpty = false) {
+  if (!names.length) return hideEmpty ? "" : `<span class="skill-pill skill-none">—</span>`;
+  return `<span class="cell-skills">${names.map(n => `<span class="skill-pill">${esc(n)}</span>`).join("")}</span>`;
 }
 
 function assignButton(target, line, skill = "") {
@@ -718,19 +938,20 @@ function renderTopRules(rules, bySkill) {
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr>${bySkill ? "<th>Skill</th>" : "<th>Source</th><th>Instruction Line</th>"}<th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num" title="All hidden retry tokens on matching traces">Hidden Tok</th><th class="num" title="Calls and tokens for this source on matching traces. Several rules can share a source.">Classifier</th></tr></thead>
+    <thead><tr><th>Skill</th>${bySkill ? "" : "<th>Source</th><th>Instruction Line</th>"}<th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num" title="All hidden retry tokens on matching traces">Hidden Tok</th><th class="num" title="Calls and tokens for this source on matching traces. Several rules can share a source.">Classifier</th></tr></thead>
     <tbody>${rules.map((r) => `
       <tr class="clickable" data-rule="${esc(r.rule)}" data-skill="${esc(r.skill)}">
-        ${bySkill ? `<td><strong>${esc(r.skill)}</strong></td>` : `
-          <td>${renderSource(r)}${r.source_type === "legacy" ? '<span class="skill-hint">Open traces to assign a skill →</span>' : ""}</td>
-          <td class="mono" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>`}
-        <td class="num"><strong>${r.fires}</strong></td>
-        <td class="num" style="color:var(--green)">${r.obeyed}</td>
-        <td class="num" style="color:var(--yellow)">${r.overruled}</td>
-        <td class="num">${fmtPct(r.overrule_rate)}</td>
-        <td class="num">${fmtMs(r.avg_check_ms)}</td>
-        <td class="num">${fmtNum(r.hidden_tokens)}</td>
-        <td class="num">${["legacy", "manual"].includes(r.source_type) ? "—" : `${fmtNum(r.source_classifier_calls)} calls · ${fmtNum(r.source_classifier_tokens)} tok`}</td>
+        <td data-label="Skill">${renderSkillCell(r)}</td>
+        ${bySkill ? "" : `
+          <td data-label="Source">${renderSource(r, false, false)}${r.source_type === "legacy" ? '<span class="skill-hint">Open traces to assign a skill →</span>' : ""}</td>
+          <td class="mono" data-label="Instruction Line" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>`}
+        <td class="num" data-label="Fires"><strong>${r.fires}</strong></td>
+        <td class="num" data-label="Obeyed" style="color:var(--green)">${r.obeyed}</td>
+        <td class="num" data-label="Overruled" style="color:var(--yellow)">${r.overruled}</td>
+        <td class="num" data-label="Overrule %">${fmtPct(r.overrule_rate)}</td>
+        <td class="num" data-label="Avg Check">${fmtMs(r.avg_check_ms)}</td>
+        <td class="num" data-label="Hidden Tok">${fmtNum(r.hidden_tokens)}</td>
+        <td class="num" data-label="Classifier">${["legacy", "manual"].includes(r.source_type) ? "—" : `${fmtNum(r.source_classifier_calls)} calls · ${fmtNum(r.source_classifier_tokens)} tok`}</td>
       </tr>`).join("")}
     </tbody></table></div>`;
   wrap.querySelectorAll("tr[data-rule]").forEach((tr, i) => {
@@ -907,6 +1128,7 @@ async function loadSessionsAndTraces() {
         <div class="step-head">
           ${badgeFor(t)}
           <strong>Step ${t.step_num}</strong>
+          ${renderSkillList(ruleSkills(t), true)}
           <span class="mono" style="color:var(--blue)">${esc(t.model)}</span>
           <span style="color:var(--subtext)">${esc(t.client || "—")} · ${esc(t.api)}${t.stream ? " stream" : ""}${t.finish_reason ? ` · ${esc(t.finish_reason)}` : ""}</span>
           <span class="right">${fmtTime(t.created_at)} · check ${fmtMs(t.check_ms)} · total ${fmtMs(t.total_ms)}${t.hidden_retry_tokens ? ` · +${fmtNum(t.hidden_retry_tokens)} hidden tok` : ""}</span>
@@ -950,7 +1172,8 @@ function renderCacheControls(filters, data) {
   }
   for (const name of data.skills) {
     const group = traceOnly.has(name) ? "Traces only" : counts.get(name) ? "Cached skills" : "Legacy labels only";
-    groups.get(group).append(new Option(name, name));
+    const n = counts.get(name) || 0;
+    groups.get(group).append(new Option(n ? `${name} (${fmtNum(n)})` : name, name));
   }
   select.replaceChildren(new Option("All skills", ""));
   for (const group of groups.values()) {
@@ -1020,16 +1243,17 @@ async function loadCache() {
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
+    <thead><tr><th>Skill</th><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
     <tbody>${data.entries.map((e) => `
       <tr>
-        <td>${renderSource(e, true)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
-        <td><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
-        <td class="mono" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
-        <td class="mono" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
-        <td class="num">${fmtNum(e.hits)}</td>
-        <td>${fmtDateTime(e.last_used) || "—"}</td>
-        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
+        <td data-label="Skill">${renderSkillCell(e)}</td>
+        <td data-label="Source / Version">${renderSource(e, true, false)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
+        <td data-label="Kind"><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
+        <td class="mono" data-label="Instruction Preview" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
+        <td class="mono" data-label="Cached Classification" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
+        <td class="num" data-label="Hits">${fmtNum(e.hits)}</td>
+        <td data-label="Last used">${fmtDateTime(e.last_used) || "—"}</td>
+        <td class="num" data-label="Action"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
       </tr>`).join("")}
     </tbody></table></div>`;
   wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
@@ -1121,9 +1345,9 @@ async function openTrace(id) {
     ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
       <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
-      <tbody>${t.classifier_sources.map(u => `<tr><td>${renderSource(u)}</td><td class="num">${fmtNum(u.calls)}</td>
-        <td class="num">${fmtNum(u.prompt_tokens)}</td><td class="num">${fmtNum(u.cached_tokens)}</td>
-        <td class="num">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
+      <tbody>${t.classifier_sources.map(u => `<tr><td data-label="Source">${renderSource(u)}</td><td class="num" data-label="Calls">${fmtNum(u.calls)}</td>
+        <td class="num" data-label="Input">${fmtNum(u.prompt_tokens)}</td><td class="num" data-label="Cached">${fmtNum(u.cached_tokens)}</td>
+        <td class="num" data-label="Output">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
     ${t.why && t.why.length ? `<h4>Classifier Verdicts (raw why)</h4><div class="codebox">${esc(JSON.stringify(t.why, null, 2))}</div>` : ""}
     ${callSection("Replacement Calls", t.second_calls)}
     ${t.second_text_preview ? `<h4>Replacement Answer</h4><div class="codebox">${esc(t.second_text_preview)}</div>` : ""}
@@ -1143,23 +1367,24 @@ function renderLiveTable() {
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="10" class="empty">Waiting for live checks…</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="11" class="empty">Waiting for live checks…</td></tr>`;
     renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
   tb.innerHTML = pageRows.map((r) => `
     <tr class="clickable" onclick="openTrace(${r.id})">
-      <td class="mono">${fmtTime(r.created_at)}</td>
-      <td>${badgeFor(r)}</td>
-      <td>${esc(r.client || "—")}</td>
-      <td class="mono">${esc(r.model)}</td>
-      <td class="trunc" title="${esc(r.session_label)}">${esc(r.session_label)}</td>
-      <td class="num">${r.step_num}</td>
-      <td>${callsPreview(r)}</td>
-      <td>${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
+      <td class="mono" data-label="Time">${fmtTime(r.created_at)}</td>
+      <td data-label="Status">${badgeFor(r)}</td>
+      <td data-label="Client">${esc(r.client || "—")}</td>
+      <td class="mono" data-label="Model">${esc(r.model)}</td>
+      <td class="trunc" data-label="Session" title="${esc(r.session_label)}">${esc(r.session_label)}</td>
+      <td data-label="Skill">${renderSkillList(ruleSkills(r))}</td>
+      <td class="num" data-label="Step">${r.step_num}</td>
+      <td data-label="Calls / Answer">${callsPreview(r)}</td>
+      <td data-label="Rule source">${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
         ? r.rule_sources[line].map(s => renderSource(s)).join("") : renderSource({})).join("") || "—"}</td>
-      <td class="num">${fmtMs(r.check_ms)}</td>
-      <td class="num">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
+      <td class="num" data-label="Check">${fmtMs(r.check_ms)}</td>
+      <td class="num" data-label="Hidden tok">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
   renderPager("live-pager", start, pageSize, rows.length, (off) => {
     state.live_page = Math.floor(off / pageSize);
@@ -1259,6 +1484,12 @@ for (const [id, key] of [["f-route", "route"], ["f-model", "model"], ["f-client"
   });
 }
 document.getElementById("btn-refresh").addEventListener("click", refreshActive);
+document.getElementById("btn-mobile-filters").addEventListener("click", (e) => {
+  const header = document.querySelector("body > header");
+  const open = header.classList.toggle("mobile-filters-open");
+  e.currentTarget.setAttribute("aria-expanded", String(open));
+  e.currentTarget.classList.toggle("active", open);
+});
 intervalSelect.addEventListener("change", () => {
   try { localStorage.setItem(intervalKey, intervalSelect.value); } catch {}
   resetRefreshTimers();
