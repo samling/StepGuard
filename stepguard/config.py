@@ -1,11 +1,52 @@
 """YAML + environment configuration for StepGuard."""
 
-from dataclasses import dataclass, field
 import os
 import re
+from dataclasses import dataclass, field
+
 import yaml
 
 _ENV_EXPR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+LINE_SOURCE_TYPES = ("system", "developer", "user", "skill", "reference")
+DEFAULT_CACHE_LINE_SOURCES = frozenset(LINE_SOURCE_TYPES)
+
+
+def _cache_flag(value):
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _cache_line_sources(value, base: frozenset[str] = DEFAULT_CACHE_LINE_SOURCES) -> frozenset[str]:
+    """Normalize a yaml/list/map switch into the enabled line-cache source names."""
+    base = frozenset(base)
+    if value is None:
+        return base
+    if isinstance(value, bool):
+        return DEFAULT_CACHE_LINE_SOURCES if value else frozenset()
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "0", "false", "no", "off"):
+            return frozenset()
+        if text in ("1", "true", "yes", "on"):
+            return DEFAULT_CACHE_LINE_SOURCES
+        value = [part.strip() for part in text.split(",")]
+    if isinstance(value, dict):
+        enabled = set(base)
+        for raw_name, raw_on in value.items():
+            name = str(raw_name).strip().lower()
+            if name in DEFAULT_CACHE_LINE_SOURCES:
+                if _cache_flag(raw_on):
+                    enabled.add(name)
+                else:
+                    enabled.discard(name)
+        return frozenset(enabled)
+    if isinstance(value, (list, tuple, set)):
+        return frozenset(
+            name for raw in value
+            if (name := str(raw).strip().lower()) in DEFAULT_CACHE_LINE_SOURCES
+        )
+    return base
 
 
 def _resolve_env(val):
@@ -30,6 +71,7 @@ class StorageConfig:
     trace_retention_days: int = 14
     max_traces: int = 100000
     known_cache_capacity: int = 32768
+    cache_unused_days: int = 1
     jsonl_mirror_path: str = ""
 
 
@@ -65,6 +107,7 @@ class EffectivePolicy:
     timeout_s: float
     router_timeout_s: float
     keepalive_s: float
+    cache_line_sources: frozenset[str]
 
 
 @dataclass
@@ -85,6 +128,7 @@ class RouteConfig:
     hold_max_chars: int | None = None
     concurrency: int | None = None
     timeout_s: float | None = None
+    cache_line_sources: frozenset[str] = field(default_factory=lambda: DEFAULT_CACHE_LINE_SOURCES)
     models: dict[str, dict] = field(default_factory=dict)
 
 
@@ -102,12 +146,14 @@ class DefaultsConfig:
     keepalive_s: float = 15.0
     record_answers: bool = True
     record_passthrough: bool = False
+    cache_line_sources: frozenset[str] = field(default_factory=lambda: DEFAULT_CACHE_LINE_SOURCES)
 
 
 @dataclass
 class AppConfig:
     inference_host: str = "127.0.0.1"
     inference_port: int = 4010
+    # pi-lens-ignore: S104
     admin_host: str = "0.0.0.0"
     admin_port: int = 4011
     default_route: str = ""
@@ -148,6 +194,9 @@ class AppConfig:
             else (route.classifier_api_key or api_key)
         )
         c_params = {**route.classifier_params, **(ov.get("classifier_params") or {})}
+        cache_sources = route.cache_line_sources
+        if "cache_line_sources" in ov and ov["cache_line_sources"] is not None:
+            cache_sources = _cache_line_sources(ov["cache_line_sources"], cache_sources)
         return EffectivePolicy(
             route_name=route.name,
             upstream_base=upstream,
@@ -167,6 +216,7 @@ class AppConfig:
             timeout_s=float(pick("timeout_s", route.timeout_s, d.timeout_s)),
             router_timeout_s=float(d.router_timeout_s),
             keepalive_s=float(d.keepalive_s),
+            cache_line_sources=cache_sources,
         )
 
     def sanitized_dict(self) -> dict:
@@ -179,6 +229,7 @@ class AppConfig:
                 "trace_retention_days": self.storage.trace_retention_days,
                 "max_traces": self.storage.max_traces,
                 "known_cache_capacity": self.storage.known_cache_capacity,
+                "cache_unused_days": self.storage.cache_unused_days,
             },
             "defaults": {
                 "step_check": self.defaults.step_check,
@@ -191,6 +242,7 @@ class AppConfig:
                 "timeout_s": self.defaults.timeout_s,
                 "record_answers": self.defaults.record_answers,
                 "record_passthrough": self.defaults.record_passthrough,
+                "cache_line_sources": sorted(self.defaults.cache_line_sources),
             },
             "reranker": {
                 "enabled": bool(self.reranker.url),
@@ -205,6 +257,7 @@ class AppConfig:
                     "workflow_checks": r.workflow_checks or self.defaults.workflow_checks,
                     "classifier_base": r.classifier_base or r.upstream_base,
                     "classifier_model": r.classifier_model,
+                    "cache_line_sources": sorted(r.cache_line_sources),
                     "models": sorted(r.models.keys()),
                 }
                 for name, r in self.routes.items()
@@ -217,7 +270,9 @@ def load_config(path: str | None = None) -> AppConfig:
     raw: dict = {}
     if cfg_path and os.path.exists(cfg_path):
         with open(cfg_path, encoding="utf-8") as fh:
-            raw = _walk_env(yaml.safe_load(fh) or {})
+            loaded = yaml.safe_load(fh) or {}
+            normalized = _walk_env(loaded)
+            raw = normalized if isinstance(normalized, dict) else {}
 
     inf = raw.get("inference") or {}
     adm = raw.get("admin") or {}
@@ -226,10 +281,11 @@ def load_config(path: str | None = None) -> AppConfig:
     df = raw.get("defaults") or {}
 
     storage = StorageConfig(
-        db_path=os.environ.get("STEPGUARD_DB_PATH", sto.get("db_path", "/var/lib/stepguard/state.sqlite3")),
+        db_path=str(os.environ.get("STEPGUARD_DB_PATH") or sto.get("db_path", "/var/lib/stepguard/state.sqlite3")),
         trace_retention_days=int(sto.get("trace_retention_days", 14)),
         max_traces=int(sto.get("max_traces", 100000)),
         known_cache_capacity=int(sto.get("known_cache_capacity", 32768)),
+        cache_unused_days=int(sto.get("cache_unused_days", os.environ.get("STEPGUARD_CACHE_UNUSED_DAYS", "1"))),
         jsonl_mirror_path=str(sto.get("jsonl_mirror_path", "") or ""),
     )
     reranker_cfg = RerankerConfig(
@@ -255,6 +311,7 @@ def load_config(path: str | None = None) -> AppConfig:
         keepalive_s=float(df.get("keepalive_s", 15.0)),
         record_answers=bool(df.get("record_answers", True)),
         record_passthrough=bool(df.get("record_passthrough", False)),
+        cache_line_sources=_cache_line_sources(df.get("cache_line_sources")),
     )
 
     routes: dict[str, RouteConfig] = {}
@@ -278,6 +335,7 @@ def load_config(path: str | None = None) -> AppConfig:
             hold_max_chars=item.get("hold_max_chars"),
             concurrency=item.get("concurrency"),
             timeout_s=item.get("timeout_s"),
+            cache_line_sources=_cache_line_sources(item.get("cache_line_sources"), defaults.cache_line_sources),
             models=dict(item.get("models") or {}),
         )
 
@@ -292,11 +350,13 @@ def load_config(path: str | None = None) -> AppConfig:
             classifier_api_key=os.environ.get("STEPGUARD_CLASSIFIER_API_KEY", ""),
         )
 
+    # pi-lens-ignore: no-server-bind-wildcard, S104
     return AppConfig(
         inference_host=os.environ.get("STEPGUARD_HOST", str(inf.get("host", "127.0.0.1"))),
-        inference_port=int(os.environ.get("STEPGUARD_PORT", inf.get("port", 4010))),
-        admin_host=os.environ.get("STEPGUARD_UI_HOST", str(adm.get("host", "0.0.0.0"))),
-        admin_port=int(os.environ.get("STEPGUARD_UI_PORT", adm.get("port", 4011))),
+        inference_port=int(os.environ.get("STEPGUARD_PORT") or inf.get("port", 4010)),
+        # pi-lens-ignore: no-server-bind-wildcard, S104
+        admin_host=os.environ.get("STEPGUARD_UI_HOST") or str(adm.get("host", "0.0.0.0")),
+        admin_port=int(os.environ.get("STEPGUARD_UI_PORT") or adm.get("port", 4011)),
         default_route=str(raw.get("default_route", "") or (next(iter(routes)) if routes else "")),
         storage=storage,
         reranker=reranker_cfg,

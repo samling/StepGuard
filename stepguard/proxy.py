@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 from dataclasses import asdict
+
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -20,7 +21,13 @@ from .helpers import (
     is_tool_error,
 )
 from .storage import RuleSource, Storage
-from .upstream import UpstreamClient, UpstreamError, UsageAcc, merge_usage_into, to_plain
+from .upstream import (
+    UpstreamClient,
+    UpstreamError,
+    UsageAcc,
+    merge_usage_into,
+    to_plain,
+)
 from .workflow_policy import WorkflowPolicy, digest
 
 logger = logging.getLogger("stepguard")
@@ -279,6 +286,7 @@ class StepGuardProxy:
             on_record=on_record,
             hold_max_chars=eff.hold_max_chars,
             concurrency=eff.concurrency,
+            cache_line_sources=eff.cache_line_sources,
         )
 
         def usage_split() -> tuple[UsageAcc, UsageAcc]:

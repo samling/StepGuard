@@ -21,7 +21,7 @@ class Instruction:
     text: str
 
 
-def candidates(sources, longest=480, most=768):
+def candidates(sources, longest=480, most: int | None = 768):
     """Keep whole lines, their original roles and conditions. Never use tool output."""
     pool = {}
     for role, text in sources:

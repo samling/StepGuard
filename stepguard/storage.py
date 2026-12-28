@@ -35,6 +35,10 @@ class RuleSource:
     def cache_key(self, *parts):
         return stable_digest(self.source_type, self.role, self.skill, self.source_path, self.version, *parts)
 
+    def identity_key(self, *parts):
+        """Source identity without its content version, for classifications that depend only on the line."""
+        return stable_digest(self.source_type, self.role, self.skill, self.source_path, *parts)
+
     @classmethod
     def from_record(cls, record):
         """Select the stable identity, excluding per-trace reasons, outcomes and costs."""
@@ -136,15 +140,49 @@ class KnownCache:
                 now = time.time()
                 try:
                     with conn:
-                        conn.executemany(
-                            "UPDATE known_cache SET hits=hits+1, last_used=?, touched=? WHERE key=?",
-                            ((now, now, key) for key in hits),
+                        hit_keys = list(hits)
+                        conn.execute(
+                            "UPDATE known_cache SET hits=hits+1, last_used=?, touched=? "
+                            "WHERE key IN (SELECT value FROM json_each(?))",
+                            (now, now, json.dumps(hit_keys)),
                         )
                         conn.execute("UPDATE cache_revision SET hits=hits+?, misses=misses+? WHERE id=1",
                                      (len(hits), misses))
                 except sqlite3.Error as exc:
                     logger.warning("known_cache=usage_failed cause=%s", type(exc).__name__)
             return hits
+
+    def prune_stale(self, stale_cutoff, unused_cutoff=None):
+        """Remove entries unused since stale_cutoff, and never-hit entries older than unused_cutoff."""
+        unused_cutoff = stale_cutoff if unused_cutoff is None else unused_cutoff
+        with self._lock:
+            conn = self._conn_fn()
+            if conn is None:
+                return 0
+            try:
+                rows = conn.execute(
+                    "SELECT key FROM known_cache "
+                    "WHERE (hits = 0 AND touched < ?) OR (COALESCE(last_used, touched) < ?)",
+                    (unused_cutoff, stale_cutoff),
+                ).fetchall()
+                if not rows:
+                    return 0
+                keys = [row[0] for row in rows]
+                with conn:
+                    conn.execute(
+                        "DELETE FROM known_cache "
+                        "WHERE (hits = 0 AND touched < ?) OR (COALESCE(last_used, touched) < ?)",
+                        (unused_cutoff, stale_cutoff),
+                    )
+                for key in keys:
+                    self._mem.pop(key, None)
+                    self._meta.pop(key, None)
+            except sqlite3.Error as exc:
+                logger.warning("known_cache=prune_failed cause=%s", type(exc).__name__)
+                return 0
+        removed = len(keys)
+        self._notify("prune", str(removed))
+        return removed
 
     def has_quiet(self, key) -> bool:
         with self._lock:
@@ -516,10 +554,12 @@ class Storage:
         trace_retention_days=14,
         max_traces=100000,
         jsonl_mirror_path="",
+        cache_unused_days=1,
     ):
         self.db_path = (db_path or "").strip()
         self.trace_retention_days = max(1, int(trace_retention_days))
         self.max_traces = max(100, int(max_traces))
+        self.cache_unused_days = max(1, int(cache_unused_days))
         self.jsonl_mirror_path = (jsonl_mirror_path or "").strip()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -566,7 +606,7 @@ class Storage:
         return False
 
     def _on_cache_change(self, action: str, key: str = "") -> None:
-        if action in ("delete", "clear"):
+        if action in ("delete", "clear", "prune"):
             self._bump_cache_revision()
         self._publish(
             {
@@ -696,6 +736,8 @@ class Storage:
         why = row.get("why") or []
         reasons = row.get("reasons") or {}
         second_calls = row.get("second_calls")
+        raw_broken = row.get("broken_count")
+        broken_count = len(broken_lines) if raw_broken is None else int(raw_broken)
         payload = (
             now,
             str(row.get("session_id") or ""),
@@ -709,7 +751,7 @@ class Storage:
             str(row.get("kind") or "step"),
             json.dumps(calls, ensure_ascii=False),
             (str(row["answer_preview"])[:3000] if row.get("answer_preview") is not None else None),
-            int(row.get("broken_count") if row.get("broken_count") is not None else len(broken_lines)),
+            broken_count,
             json.dumps(broken_lines, ensure_ascii=False),
             json.dumps(why, ensure_ascii=False),
             json.dumps(reasons, ensure_ascii=False),
@@ -759,9 +801,8 @@ class Storage:
                     self.prune()
 
         if self.jsonl_mirror_path:
-            with suppress(OSError):
-                with open(self.jsonl_mirror_path, "a", encoding="utf-8") as fh:
-                    fh.write(
+            with suppress(OSError), open(self.jsonl_mirror_path, "a", encoding="utf-8") as fh:
+                fh.write(
                         json.dumps(
                             {
                                 "id": trace_id,
@@ -832,6 +873,8 @@ class Storage:
                     "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 5000)"
                 )
                 self._conn.commit()
+        now = time.time()
+        self.known.prune_stale(cutoff, now - self.cache_unused_days * 86400)
 
     def _where(self, window_s=None, route="", model="", client="", session_id="", only_refused=False):
         clauses, params = ["1=1"], []
@@ -855,7 +898,7 @@ class Storage:
         return " AND ".join(clauses), params
 
     def _decode_row(self, cols, vals):
-        rec = dict(zip(cols, vals))
+        rec = dict(zip(cols, vals, strict=True))
         for src, dst in (
             ("calls_json", "calls"),
             ("broken_lines_json", "broken_lines"),
@@ -880,7 +923,10 @@ class Storage:
     def latest_skill_traces(self):
         """Include catalog, manually labeled and classifier sources even after cache eviction."""
         with self._lock:
-            rows = self._conn.execute("""
+            conn = self._conn
+            if conn is None:
+                return {}
+            rows = conn.execute("""
                 WITH sources AS (
                     SELECT t.id, s.value AS source
                     FROM traces t, json_each(t.rule_sources_json) line, json_each(line.value) s
@@ -900,23 +946,33 @@ class Storage:
 
     def label_legacy_rule(self, trace_id, line, skill):
         """A label belongs to one occurrence, never to every rule with the same wording."""
-        with self._lock, self._conn as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT broken_lines_json, rule_sources_json FROM traces WHERE id=?", (trace_id,)
-            ).fetchone()
-            if not row or line not in json.loads(row[0]):
+        with self._lock:
+            conn = self._conn
+            if conn is None:
                 return False
-            sources = json.loads(row[1])
-            if any(s.get("source_type") != "manual" for s in sources.get(line, [])):
-                return False
-            if skill:
-                source = RuleSource("manual", skill=skill)
-                sources[line] = [{**asdict(source), "source_id": source.cache_key()}]
-            else:
-                sources.pop(line, None)
-            conn.execute("UPDATE traces SET rule_sources_json=? WHERE id=?",
-                         (json.dumps(sources, ensure_ascii=False), trace_id))
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT broken_lines_json, rule_sources_json FROM traces WHERE id=?", (trace_id,)
+                ).fetchone()
+                if not row:
+                    return False
+                try:
+                    broken = json.loads(row[0])
+                    sources = json.loads(row[1])
+                except (TypeError, ValueError):
+                    return False
+                if line not in broken:
+                    return False
+                if any(s.get("source_type") != "manual" for s in sources.get(line, [])):
+                    return False
+                if skill:
+                    source = RuleSource("manual", skill=skill)
+                    sources[line] = [{**asdict(source), "source_id": source.cache_key()}]
+                else:
+                    sources.pop(line, None)
+                conn.execute("UPDATE traces SET rule_sources_json=? WHERE id=?",
+                             (json.dumps(sources, ensure_ascii=False), trace_id))
         self._publish({"type": "attribution", "id": trace_id})
         return True
 
@@ -984,7 +1040,11 @@ class Storage:
             source_id=source_id,
         )
         with self._lock:
-            row = self._conn.execute(f"SELECT COUNT(*) FROM traces WHERE {where}", params).fetchone()
+            conn = self._conn
+            if conn is None:
+                return 0
+            # pi-lens-ignore: python-sql-injection
+            row = conn.execute(f"SELECT COUNT(*) FROM traces WHERE {where}", params).fetchone()  # noqa: S608
         return int(row[0] or 0) if row else 0
 
     def list_traces(
@@ -1014,7 +1074,7 @@ class Storage:
             source_id=source_id,
         )
         off = max(0, int(offset))
-        sql = f"SELECT * FROM traces WHERE {where} ORDER BY created_at DESC, id DESC"
+        sql = f"SELECT * FROM traces WHERE {where} ORDER BY created_at DESC, id DESC"  # noqa: S608
         query_params = [*params]
         if limit is None:
             if off:
@@ -1025,13 +1085,20 @@ class Storage:
             sql += " LIMIT ? OFFSET ?"
             query_params.extend([lim, off])
         with self._lock:
-            cur = self._conn.execute(sql, query_params)
+            conn = self._conn
+            if conn is None:
+                return []
+            # pi-lens-ignore: python-sql-injection
+            cur = conn.execute(sql, query_params)
             cols = [d[0] for d in cur.description]
             return [self._decode_row(cols, row) for row in cur.fetchall()]
 
     def get_trace(self, trace_id: int):
         with self._lock:
-            cur = self._conn.execute("SELECT * FROM traces WHERE id = ?", (int(trace_id),))
+            conn = self._conn
+            if conn is None:
+                return None
+            cur = conn.execute("SELECT * FROM traces WHERE id = ?", (int(trace_id),))
             row = cur.fetchone()
             if not row:
                 return None
@@ -1050,7 +1117,12 @@ class Storage:
             window_s=window_s, route=route, model=model, client=client, search=search
         )
         with self._lock:
-            row = self._conn.execute(
+            conn = self._conn
+            if conn is None:
+                return 0
+            # pi-lens-ignore: python-sql-injection
+            row = conn.execute(
+                # pi-lens-ignore: S608
                 f"SELECT COUNT(DISTINCT session_id) FROM traces WHERE {where}", params
             ).fetchone()
         return int(row[0] or 0) if row else 0
@@ -1062,6 +1134,7 @@ class Storage:
             window_s=window_s, route=route, model=model, client=client, search=search
         )
         off = max(0, int(offset))
+        # pi-lens-ignore: S608
         sql = f"""
                 SELECT
                     session_id,
@@ -1095,7 +1168,11 @@ class Storage:
             sql += " LIMIT ? OFFSET ?"
             query_params.extend([lim, off])
         with self._lock:
-            rows = self._conn.execute(sql, query_params).fetchall()
+            conn = self._conn
+            if conn is None:
+                return []
+            # pi-lens-ignore: python-sql-injection
+            rows = conn.execute(sql, query_params).fetchall()
         cols = [
             "session_id", "session_label", "route", "model", "client", "started_at", "last_at",
             "checks", "refused", "overruled", "answer_holds", "errors", "total_check_ms",
@@ -1103,7 +1180,7 @@ class Storage:
         ]
         out = []
         for r in rows:
-            d = dict(zip(cols, r))
+            d = dict(zip(cols, r, strict=True))
             d["duration_s"] = round(max(0.0, (d["last_at"] or 0) - (d["started_at"] or 0)), 1)
             out.append(d)
         return out
@@ -1111,7 +1188,10 @@ class Storage:
     def top_rules(self, *, window_s=None, route="", model="", client="", limit=25, skill="", by_skill=False):
         where, params = self._where(window_s, route, model, client, only_refused=True)
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._conn
+            # pi-lens-ignore: python-sql-injection
+            rows = [] if conn is None else conn.execute(
+                # pi-lens-ignore: S608
                 f"""SELECT broken_lines_json, rule_sources_json, overruled, hidden_retry_tokens, check_ms,
                     classifier_prompt_tokens + classifier_completion_tokens, classifier_sources_json
                     FROM traces WHERE {where}""",
@@ -1165,7 +1245,10 @@ class Storage:
     def summary(self, *, window_s=86400, route="", model="", client=""):
         where, params = self._where(window_s, route, model, client)
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._conn
+            # pi-lens-ignore: python-sql-injection
+            rows = [] if conn is None else conn.execute(
+                # pi-lens-ignore: S608
                 f"""
                 SELECT created_at, kind, broken_count, overruled, check_ms, total_ms,
                        classifier_calls, classifier_prompt_tokens, classifier_completion_tokens,
@@ -1178,9 +1261,11 @@ class Storage:
                 params,
             ).fetchall()
             facets = {
-                "routes": [r[0] for r in self._conn.execute("SELECT DISTINCT route FROM traces ORDER BY route").fetchall() if r[0]],
-                "models": [r[0] for r in self._conn.execute("SELECT DISTINCT model FROM traces ORDER BY model").fetchall() if r[0]],
-                "clients": [r[0] for r in self._conn.execute("SELECT DISTINCT client FROM traces ORDER BY client").fetchall() if r[0]],
+                "routes": [], "models": [], "clients": [],
+            } if conn is None else {
+                "routes": [r[0] for r in conn.execute("SELECT DISTINCT route FROM traces ORDER BY route").fetchall() if r[0]],
+                "models": [r[0] for r in conn.execute("SELECT DISTINCT model FROM traces ORDER BY model").fetchall() if r[0]],
+                "clients": [r[0] for r in conn.execute("SELECT DISTINCT client FROM traces ORDER BY client").fetchall() if r[0]],
             }
 
         total = len(rows)

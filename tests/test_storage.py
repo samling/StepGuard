@@ -1,6 +1,5 @@
 """Tests for unified SQLite WAL storage: KnownCache, trace recording, rollups, pruning, EventBus, Prometheus."""
 
-import asyncio
 import json
 import os
 import tempfile
@@ -58,6 +57,57 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             st3.known.clear()
             self.assertEqual(len(st3.known), 0)
             st3.close()
+
+    def test_prune_unused_and_stale_cache_entries_bumps_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.sqlite3")
+            st = Storage(db, trace_retention_days=7, cache_unused_days=1)
+            self.addCleanup(st.close)
+            now = time.time()
+            old_unused = stable_digest("prune", "old-unused")
+            old_used = stable_digest("prune", "old-used")
+            recent_used = stable_digest("prune", "recent-used")
+            fresh_unused = stable_digest("prune", "fresh-unused")
+            for key in (old_unused, old_used, recent_used, fresh_unused):
+                st.known.set_with_meta(key, [], kind="wanted", preview=key)
+            conn = st._conn
+            assert conn is not None
+            conn.execute("UPDATE known_cache SET touched=?, hits=0 WHERE key=?",
+                         (now - 2 * 86400, old_unused))
+            conn.execute("UPDATE known_cache SET touched=?, last_used=?, hits=1 WHERE key=?",
+                         (now - 8 * 86400, now - 8 * 86400, old_used))
+            conn.execute("UPDATE known_cache SET touched=?, last_used=?, hits=1 WHERE key=?",
+                         (now - 2 * 86400, now - 2 * 86400, recent_used))
+            conn.commit()
+            revision = st._read_cache_revision()
+
+            st.prune()
+
+            self.assertGreater(st._read_cache_revision(), revision)
+            self.assertFalse(st.known.has_quiet(old_unused))
+            self.assertFalse(st.known.has_quiet(old_used))
+            self.assertTrue(st.known.has_quiet(recent_used))
+            self.assertTrue(st.known.has_quiet(fresh_unused))
+            reopened = Storage(db, trace_retention_days=7, cache_unused_days=1)
+            self.addCleanup(reopened.close)
+            self.assertFalse(reopened.known.has_quiet(old_unused))
+            self.assertFalse(reopened.known.has_quiet(old_used))
+            self.assertTrue(reopened.known.has_quiet(recent_used))
+
+    def test_lookup_keys_updates_many_hit_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Storage(os.path.join(tmp, "state.sqlite3"))
+            self.addCleanup(st.close)
+            keys = [stable_digest("many", i) for i in range(450)]
+            for index, key in enumerate(keys):
+                st.known.set_with_meta(key, [], kind="wanted", preview=str(index))
+
+            self.assertEqual(st.known.lookup_keys(keys), set(keys))
+            entries = st.known.search(limit=5000)
+            self.assertEqual(len(entries), len(keys))
+            self.assertTrue(all(e["hits"] == 1 and e["last_used"] for e in entries))
+            self.assertEqual(st.known.lookup_keys(keys), set(keys))
+            self.assertTrue(all(e["hits"] == 2 for e in st.known.search(limit=5000)))
 
     def test_traces_summary_sessions_top_rules_prune_and_prometheus(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +204,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
 
             # Detail lookup
             detail = st.get_trace(id1)
+            assert detail is not None
             self.assertEqual(detail["id"], id1)
             self.assertEqual(detail["broken_lines"], ["Use read instead of cat."])
             self.assertTrue(detail["stream"])
@@ -283,6 +334,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             st = Storage(db)
             tid = st.record_trace({"session_id": "s", "session_label": "S", "route": "r", "model": "m", "finish_reason": "length"})
             row = st.get_trace(tid)
+            assert row is not None
             self.assertEqual(row["finish_reason"], "length")
             st.close()
 
