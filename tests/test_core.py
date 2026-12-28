@@ -130,6 +130,17 @@ name: sample
             ),
             "Keep this.\nUse [Tool result]: inline",
         )
+        self.assertEqual(
+            step_check.strip_serialized_history(
+                '[IMPORTANT: The user has invoked the "alpha" skill, indicating they want you to follow its instructions.]\n'
+                '---\nname: alpha\ndescription: Demo\n---\nUse read instead of bash.'
+            ),
+            "Use read instead of bash.",
+        )
+        self.assertEqual(
+            step_check.split_lines([("user", "---\nname: alpha\n---\nUse read instead of bash.")]),
+            ["Use read instead of bash."],
+        )
         self.assertEqual(step_check._result_summary("read", "a\nb\nc\n"), "ok (3 lines)")
         self.assertEqual(step_check._result_summary("read", "showing lines 1-50 of 200"), "ok (lines 1-50 of 200)")
         self.assertEqual(

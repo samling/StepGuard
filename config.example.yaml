@@ -14,6 +14,7 @@ storage:
   trace_retention_days: 14
   max_traces: 100000
   known_cache_capacity: 32768
+  cache_unused_days: 1
   # Optional legacy JSONL audit mirror (empty disables file mirror; SQLite WAL is always primary):
   jsonl_mirror_path: ""
 
@@ -40,6 +41,13 @@ defaults:
   router_timeout_s: 8.0
   keepalive_s: 15.0
   record_passthrough: false
+  # Per-source line classification cache switches. Default is all true.
+  cache_line_sources:
+    system: true
+    developer: true
+    user: true
+    skill: true
+    reference: true
 
 default_route: "local-vllm"
 
@@ -51,6 +59,9 @@ routes:
     api_key: "dummy"
     step_check: true
     workflow_checks: "adaptive"
+    # Optional route override; unspecified entries inherit from defaults:
+    # cache_line_sources:
+    #   user: false
     classifier_model: "deepseek-v4.1-flash-lite"
     classifier_params:
       temperature: 0

@@ -72,11 +72,16 @@ routes:
             self.assertEqual(cfg.reranker.url, "http://127.0.0.1:8005/v1/rerank")
 
             # Route resolution
-            self.assertEqual(cfg.resolve_route(None).name, "spark")
-            self.assertEqual(cfg.resolve_route("remote").name, "remote")
+            default_route = cfg.resolve_route(None)
+            assert default_route is not None
+            self.assertEqual(default_route.name, "spark")
+            remote_route = cfg.resolve_route("remote")
+            assert remote_route is not None
+            self.assertEqual(remote_route.name, "remote")
             self.assertIsNone(cfg.resolve_route("nonexistent"))
 
             spark = cfg.resolve_route("spark")
+            assert spark is not None
             self.assertEqual(spark.upstream_base, "http://127.0.0.1:8000/v1")
             self.assertEqual(spark.api_key, "super-secret-spark")
 
@@ -102,6 +107,7 @@ routes:
 
             # Remote fallback env default
             remote = cfg.resolve_route("remote")
+            assert remote is not None
             self.assertEqual(remote.api_key, "fallback-key")
             self.assertTrue(remote.forward_auth)
 
@@ -110,6 +116,49 @@ routes:
             self.assertNotIn("super-secret-spark", safe)
             self.assertNotIn("secret-cls-key", safe)
             self.assertNotIn("fallback-key", safe)
+        finally:
+            os.unlink(cfg_path)
+
+    def test_cache_sources_and_pruning_config(self):
+        yaml_text = """
+storage:
+  cache_unused_days: 2
+defaults:
+  cache_line_sources:
+    user: false
+routes:
+  chat:
+    upstream_base: "http://127.0.0.1:8000/v1"
+    cache_line_sources:
+      user: true
+      reference: false
+    models:
+      small:
+        cache_line_sources: [system, developer, skill]
+  disabled:
+    upstream_base: "http://127.0.0.1:8001/v1"
+    cache_line_sources: false
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+            tf.write(yaml_text)
+            cfg_path = tf.name
+        try:
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.storage.cache_unused_days, 2)
+            self.assertEqual(cfg.defaults.cache_line_sources, {"system", "developer", "skill", "reference"})
+            chat = cfg.resolve_route("chat")
+            assert chat is not None
+            self.assertEqual(chat.cache_line_sources, {"system", "developer", "user", "skill"})
+            self.assertEqual(cfg.effective(chat, "main").cache_line_sources,
+                             {"system", "developer", "user", "skill"})
+            self.assertEqual(cfg.effective(chat, "small").cache_line_sources,
+                             {"system", "developer", "skill"})
+            disabled = cfg.resolve_route("disabled")
+            assert disabled is not None
+            self.assertEqual(disabled.cache_line_sources, frozenset())
+            safe = cfg.sanitized_dict()
+            self.assertIn("cache_line_sources", safe["defaults"])
+            self.assertIn("cache_unused_days", safe["storage"])
         finally:
             os.unlink(cfg_path)
 
@@ -125,7 +174,7 @@ routes:
         ):
             cfg = load_config("/nonexistent/path.yaml")
         route = cfg.resolve_route(None)
-        self.assertIsNotNone(route)
+        assert route is not None
         self.assertEqual(route.upstream_base, "http://127.0.0.1:9000/v1")
         self.assertEqual(route.classifier_model, "small")
 

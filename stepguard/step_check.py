@@ -183,6 +183,16 @@ _SUMMARY_HEADER = re.compile(
     re.IGNORECASE,
 )
 _HISTORY_LINE = re.compile(r"^[ \t]*\[(?:Assistant tool call|Tool result)\]:[^\n]*(?:\n+|$)", re.MULTILINE)
+_INVOKED_SKILL = re.compile(
+    r"\A\s*\[IMPORTANT:\s*The user has invoked the [\"'][^\"']+[\"'] skill[^\n]*(?:\n+|$)",
+    re.IGNORECASE,
+)
+_FRONTMATTER = re.compile(r"\A\s*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def strip_frontmatter(text):
+    """Drop a leading YAML frontmatter block from a guide or message."""
+    return _FRONTMATTER.sub("", text, count=1)
 
 
 def strip_summary(text):
@@ -196,8 +206,11 @@ def strip_summary(text):
 
 
 def strip_serialized_history(text):
-    """Drop serialized tool-call/result lines replayed inside user messages."""
-    return _HISTORY_LINE.sub("", text).strip() if _HISTORY_LINE.search(text) else text
+    """Drop serialized history wrappers replayed inside user messages."""
+    cleaned = _HISTORY_LINE.sub("", text)
+    cleaned = _INVOKED_SKILL.sub("", cleaned, count=1)
+    cleaned = strip_frontmatter(cleaned).strip()
+    return cleaned if cleaned != text.strip() else text
 
 
 def _json_schema(name, schema):
@@ -419,7 +432,8 @@ def plain(text):
 
 
 def split_lines(sources):
-    return [rule.text for rule in ia.candidates(sources, longest=1200, most=None).values()]
+    cleaned = [(role, strip_frontmatter(text)) for role, text in sources]
+    return [rule.text for rule in ia.candidates(cleaned, longest=1200, most=None).values()]
 
 
 def inline_guides(role, text):
@@ -555,9 +569,14 @@ class StepCheck:
     """Reads one request. `classify(prompt, body)` returns JSON text. Tool output only supplies outcomes."""
 
     def __init__(self, data, responses, policy, classify, *, on_record=None, hold_max_chars=None, concurrency=None,
-                 classify_source=None):
+                 classify_source=None, cache_line_sources=None):
         self.data, self.responses, self.policy, self.classify = data, responses, policy, classify
         self.classify_source = classify_source
+        self.cache_line_sources = (
+            frozenset(cache_line_sources) if cache_line_sources is not None
+            else frozenset({"system", "developer", "user", "skill", "reference"})
+        )
+        self.local_known = {}
         self.on_record = on_record
         self.hold_max_chars = HOLD_MAX_CHARS if hold_max_chars is None else max(0, int(hold_max_chars))
         self.unopened, self.rest, self.own, self.opening, self.shown = None, None, 0, None, time.time()
@@ -568,6 +587,9 @@ class StepCheck:
         self.known_misses = 0
         self.rule_sources = {}
         self.source_reasons = {}
+
+    def _cache_enabled(self, source_type):
+        return source_type in self.cache_line_sources
 
     def _reason(self, line, source, why):
         self.source_reasons.setdefault((line, source), why)
@@ -741,16 +763,25 @@ class StepCheck:
 
     def known(self, prompt):
         """What the instructions say by themselves, as far as their lines have been read."""
-        keys = enumerate((self._line_key(prompt, s, line) for s, line in zip(self.sources, self.rules, strict=True)), 1)
-        return [{**item, "id": i} for i, key in keys for item in KNOWN.get(key, ())]
+        found = []
+        for i, (source, line) in enumerate(zip(self.sources, self.rules, strict=True), 1):
+            key = self._line_key(prompt, source, line)
+            items = (KNOWN.get(key, ()) if self._cache_enabled(source.source_type)
+                     else self.local_known.get(key, ()))
+            found.extend({**item, "id": i} for item in items)
+        return found
 
     async def read(self, prompt):
         """Ask about the lines that are new, a few at a time."""
         groups = {}
         for source, line in zip(self.sources, self.rules, strict=True):
             groups.setdefault(source, {})[line] = self._line_key(prompt, source, line)
-        keys = (k for group in groups.values() for k in group.values())
-        hits = KNOWN.lookup_keys(keys) if hasattr(KNOWN, "lookup_keys") else {k for k in keys if k in KNOWN}
+        enabled = [k for s, group in groups.items() if self._cache_enabled(s.source_type)
+                   for k in group.values()]
+        if enabled:
+            hits = KNOWN.lookup_keys(enabled) if hasattr(KNOWN, "lookup_keys") else {k for k in enabled if k in KNOWN}
+        else:
+            hits = set()
         self.known_hits += len(hits)
         await asyncio.gather(*(self._read_source(prompt, s, keys, hits) for s, keys in groups.items()))
 
@@ -758,9 +789,11 @@ class StepCheck:
         """Never classify a skill line in a batch containing another source's instructions."""
         key, size, example, times = SINGLE[prompt]
         kind = SINGLE_KINDS[prompt]
-        new = [line for line, k in keys.items() if k not in hits and PAUSED.get(k, 0) <= time.time()]
+        cache = self._cache_enabled(source.source_type)
+        new = [line for line, k in keys.items()
+               if (not cache or k not in hits) and PAUSED.get(k, 0) <= time.time()]
         self.known_misses += len(new)
-        if new and reranker.enabled():
+        if cache and new and reranker.enabled():
             triaged = await reranker.triage_lines(kind, new)
             if triaged is not None:
                 new, dropped = triaged
@@ -779,7 +812,9 @@ class StepCheck:
                 return
             for i, line in enumerate(piece, len(example) + 1):
                 said = [item for item in found if item.get("id") == i]
-                if said or not (KNOWN.has_quiet(keys[line]) if hasattr(KNOWN, "has_quiet") else keys[line] in KNOWN):
+                if not cache:
+                    self.local_known[keys[line]] = said
+                elif said or not (KNOWN.has_quiet(keys[line]) if hasattr(KNOWN, "has_quiet") else keys[line] in KNOWN):
                     _cache_put(keys[line], said, kind=kind, preview=line, source=source)
 
         rounds = [new, new[::-1]][:times if len(new) > 1 else 1]
@@ -865,7 +900,12 @@ class StepCheck:
 
     async def meant(self, claim, each, source):
         """Whether a line really names a time for the call it seems to want. Asked about once, next to the question about the step."""
+        cache = self._cache_enabled(source.source_type)
         known = self._claim_key(claim, each, source)
+        if not cache:
+            self.known_misses += 1
+            said = await self.ask(TIME, f"{self.given}\n\n{claim}", source)
+            return said.get("when") == "before" or each and said.get("when") == "each time" and bool(said.get("quote"))
         if known not in KNOWN:
             self.known_misses += 1
             said = await self.ask(TIME, f"{self.given}\n\n{claim}", source)
@@ -900,14 +940,19 @@ class StepCheck:
         source, text = guide
         used = [*self.used, *(json.dumps(arguments(c), ensure_ascii=False) for c in calls)]
         rules, found = split_lines([("system", text)]), []
+        cache = self._cache_enabled(source.source_type)
         known = self._files_key(source)
-        if known not in KNOWN:
+        if not cache:
+            self.known_misses += 1
+            found_files = await self.once(FIRST, numbered(rules), "files", source)
+        elif known not in KNOWN:
             self.known_misses += 1
             found_files = await self.once(FIRST, numbered(rules), "files", source)
             _cache_put(known, found_files, kind="first", preview=rules[0] if rules else text[:120], source=source)
         else:
             self.known_hits += 1
-        for item in KNOWN[known]:
+            found_files = KNOWN[known]
+        for item in found_files:
             i, file = item.get("id"), item.get("file")
             # Some clients print the address of the skill itself above its text.
             if type(i) is int and 0 < i <= len(rules) and isinstance(file, str) and not file.endswith("SKILL.md"):

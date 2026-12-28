@@ -230,6 +230,10 @@ StepGuard checks only instructions in the current request. The cache saves the c
 
 Single-line rule questions (`intervals`, `wanted`, `orders`, and `time`) use the source identity, the tool list, and the line text. Unchanged lines keep their cached result when an unrelated part of a guide, prompt, or session changes. Changing the line text or the tool list creates a new entry. Whole-guide `first` results and trace source IDs still use the source content version.
 
+Set `cache_line_sources` under `defaults`, a route, or a model override to control line caching for each source. The value can be a map of booleans for `system`, `developer`, `user`, `skill`, and `reference`, a list of enabled source names, or a boolean for all sources. The default enables all five. A disabled source is still classified and enforced on each request, but StepGuard does not read or write its cache rows.
+
+StepGuard removes serialized conversation summaries, `[Assistant tool call]:` and `[Tool result]:` lines, leading YAML frontmatter, and the inline skill invocation wrapper from rule extraction.
+
 Supply a session ID to keep task state, overrides, and returned-file tracking separate between otherwise identical conversations. A guide that a user includes directly retains the user’s authority.
 
 </details>
@@ -341,7 +345,7 @@ To restart only the console, run `docker compose restart stepguard-admin`.
 | What if the classifier rejects a JSON schema? | With `structured: auto`, StepGuard tries `json_object` next. It can then request JSON without a format setting. |
 | Why did a shell search pass? | For rules that prefer a grep tool, StepGuard allows shell searches with `rg` or `ripgrep`. |
 | Can I reduce the number of rules the classifier reads? | An optional reranker scores skills and lines for relevance. Set `reranker.url` to enable it. |
-| How long does StepGuard keep data? | `trace_retention_days` and `max_traces` limit trace history. Unused zero-hit cache entries older than `trace_retention_days` are pruned with trace pruning. `known_cache_capacity` limits the number of cached results. |
+| How long does StepGuard keep data? | `trace_retention_days` and `max_traces` limit trace history. Never-hit cache entries older than `cache_unused_days` (default: 1) are pruned with trace pruning. Entries unused for longer than `trace_retention_days` are also pruned. `known_cache_capacity` limits the number of cached results. |
 
 ### Skip checks for one request
 

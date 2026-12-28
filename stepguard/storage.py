@@ -152,21 +152,28 @@ class KnownCache:
                     logger.warning("known_cache=usage_failed cause=%s", type(exc).__name__)
             return hits
 
-    def prune_unused(self, cutoff):
-        """Remove entries that were never hit and are older than cutoff."""
+    def prune_stale(self, stale_cutoff, unused_cutoff=None):
+        """Remove entries unused since stale_cutoff, and never-hit entries older than unused_cutoff."""
+        unused_cutoff = stale_cutoff if unused_cutoff is None else unused_cutoff
         with self._lock:
             conn = self._conn_fn()
             if conn is None:
                 return 0
             try:
                 rows = conn.execute(
-                    "SELECT key FROM known_cache WHERE hits = 0 AND touched < ?", (cutoff,)
+                    "SELECT key FROM known_cache "
+                    "WHERE (hits = 0 AND touched < ?) OR (COALESCE(last_used, touched) < ?)",
+                    (unused_cutoff, stale_cutoff),
                 ).fetchall()
                 if not rows:
                     return 0
                 keys = [row[0] for row in rows]
                 with conn:
-                    conn.execute("DELETE FROM known_cache WHERE hits = 0 AND touched < ?", (cutoff,))
+                    conn.execute(
+                        "DELETE FROM known_cache "
+                        "WHERE (hits = 0 AND touched < ?) OR (COALESCE(last_used, touched) < ?)",
+                        (unused_cutoff, stale_cutoff),
+                    )
                 for key in keys:
                     self._mem.pop(key, None)
                     self._meta.pop(key, None)
@@ -547,10 +554,12 @@ class Storage:
         trace_retention_days=14,
         max_traces=100000,
         jsonl_mirror_path="",
+        cache_unused_days=1,
     ):
         self.db_path = (db_path or "").strip()
         self.trace_retention_days = max(1, int(trace_retention_days))
         self.max_traces = max(100, int(max_traces))
+        self.cache_unused_days = max(1, int(cache_unused_days))
         self.jsonl_mirror_path = (jsonl_mirror_path or "").strip()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -792,9 +801,8 @@ class Storage:
                     self.prune()
 
         if self.jsonl_mirror_path:
-            with suppress(OSError):
-                with open(self.jsonl_mirror_path, "a", encoding="utf-8") as fh:
-                    fh.write(
+            with suppress(OSError), open(self.jsonl_mirror_path, "a", encoding="utf-8") as fh:
+                fh.write(
                         json.dumps(
                             {
                                 "id": trace_id,
@@ -865,7 +873,8 @@ class Storage:
                     "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 5000)"
                 )
                 self._conn.commit()
-        self.known.prune_unused(cutoff)
+        now = time.time()
+        self.known.prune_stale(cutoff, now - self.cache_unused_days * 86400)
 
     def _where(self, window_s=None, route="", model="", client="", session_id="", only_refused=False):
         clauses, params = ["1=1"], []
@@ -889,7 +898,7 @@ class Storage:
         return " AND ".join(clauses), params
 
     def _decode_row(self, cols, vals):
-        rec = dict(zip(cols, vals))
+        rec = dict(zip(cols, vals, strict=True))
         for src, dst in (
             ("calls_json", "calls"),
             ("broken_lines_json", "broken_lines"),
@@ -1113,6 +1122,7 @@ class Storage:
                 return 0
             # pi-lens-ignore: python-sql-injection
             row = conn.execute(
+                # pi-lens-ignore: S608
                 f"SELECT COUNT(DISTINCT session_id) FROM traces WHERE {where}", params
             ).fetchone()
         return int(row[0] or 0) if row else 0
@@ -1124,6 +1134,7 @@ class Storage:
             window_s=window_s, route=route, model=model, client=client, search=search
         )
         off = max(0, int(offset))
+        # pi-lens-ignore: S608
         sql = f"""
                 SELECT
                     session_id,
@@ -1169,7 +1180,7 @@ class Storage:
         ]
         out = []
         for r in rows:
-            d = dict(zip(cols, r))
+            d = dict(zip(cols, r, strict=True))
             d["duration_s"] = round(max(0.0, (d["last_at"] or 0) - (d["started_at"] or 0)), 1)
             out.append(d)
         return out
@@ -1180,6 +1191,7 @@ class Storage:
             conn = self._conn
             # pi-lens-ignore: python-sql-injection
             rows = [] if conn is None else conn.execute(
+                # pi-lens-ignore: S608
                 f"""SELECT broken_lines_json, rule_sources_json, overruled, hidden_retry_tokens, check_ms,
                     classifier_prompt_tokens + classifier_completion_tokens, classifier_sources_json
                     FROM traces WHERE {where}""",
@@ -1236,6 +1248,7 @@ class Storage:
             conn = self._conn
             # pi-lens-ignore: python-sql-injection
             rows = [] if conn is None else conn.execute(
+                # pi-lens-ignore: S608
                 f"""
                 SELECT created_at, kind, broken_count, overruled, check_ms, total_ms,
                        classifier_calls, classifier_prompt_tokens, classifier_completion_tokens,

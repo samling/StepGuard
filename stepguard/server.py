@@ -5,6 +5,8 @@ import asyncio
 import logging
 import signal
 import time
+from contextlib import suppress
+
 import uvicorn
 
 from . import reranker, step_check
@@ -35,6 +37,7 @@ def build_storage(cfg: AppConfig) -> Storage:
         known_capacity=cfg.storage.known_cache_capacity,
         trace_retention_days=cfg.storage.trace_retention_days,
         max_traces=cfg.storage.max_traces,
+        cache_unused_days=cfg.storage.cache_unused_days,
         jsonl_mirror_path=cfg.storage.jsonl_mirror_path,
     )
 
@@ -55,17 +58,15 @@ async def run_proxy_server(cfg: AppConfig):
             access_log=False,
         )
     )
-    proxy_srv.install_signal_handlers = lambda: None
+    proxy_srv.install_signal_handlers = lambda: None  # pyright: ignore[reportAttributeAccessIssue]
     loop = asyncio.get_running_loop()
 
     def _shutdown():
         proxy_srv.should_exit = True
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(NotImplementedError):
             loop.add_signal_handler(sig, _shutdown)
-        except NotImplementedError:
-            pass
 
     logger.info(
         "stepguard inference starting inference=%s:%d routes=%s db=%s",
@@ -113,8 +114,8 @@ async def run_servers(cfg: AppConfig):
     )
 
     # Disable uvicorn's own signal handlers so one SIGINT/SIGTERM shuts down both cleanly.
-    proxy_srv.install_signal_handlers = lambda: None
-    admin_srv.install_signal_handlers = lambda: None
+    proxy_srv.install_signal_handlers = lambda: None  # pyright: ignore[reportAttributeAccessIssue]
+    admin_srv.install_signal_handlers = lambda: None  # pyright: ignore[reportAttributeAccessIssue]
 
     loop = asyncio.get_running_loop()
 
@@ -123,10 +124,8 @@ async def run_servers(cfg: AppConfig):
         admin_srv.should_exit = True
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(NotImplementedError):
             loop.add_signal_handler(sig, _shutdown)
-        except NotImplementedError:
-            pass
 
     logger.info(
         "stepguard starting inference=%s:%d admin=%s:%d routes=%s db=%s",

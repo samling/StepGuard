@@ -86,8 +86,14 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             return '{"counted":[]}'
         return "{}"
 
-    def checker(self, **kwargs):
-        checker = sc.StepCheck(transcript(**kwargs), False, self.policy, self.classify)
+    def checker(self, cache_line_sources=None, **kwargs):
+        checker = sc.StepCheck(
+            transcript(**kwargs),
+            False,
+            self.policy,
+            self.classify,
+            cache_line_sources=cache_line_sources,
+        )
         checker.context()
         return checker
 
@@ -119,6 +125,34 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="beta")), 2)
         self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 4)
         self.assertEqual(len(self.proxy.known.search(kind="wanted", source_type="user")), 1)
+
+    async def test_disabled_source_cache_is_not_read_or_written(self):
+        enabled = frozenset({"system", "developer", "skill", "reference"})
+        calls = []
+
+        async def classify_source(prompt, _body, source):
+            calls.append((prompt, source.source_type))
+            if prompt == sc.WANTED and source.source_type == "user":
+                return '{"wanted":[{"id":2,"quote":"Use read","tools":["read"]}]}'
+            return '{"wanted":[]}'
+
+        first = self.checker(cache_line_sources=enabled)
+        first.classify_source = classify_source
+        await first.read(sc.WANTED)
+        self.assertFalse(self.proxy.known.search(kind="wanted", source_type="user"))
+        self.assertTrue(self.proxy.known.search(kind="wanted", source_type="system"))
+        self.assertEqual(len(first.known(sc.WANTED)), 1)
+        self.assertEqual(first.known_misses, 9)
+
+        calls.clear()
+        second = self.checker(cache_line_sources=enabled)
+        second.classify_source = classify_source
+        await second.read(sc.WANTED)
+        self.assertEqual(second.known_hits, 8)
+        self.assertEqual(second.known_misses, 1)
+        self.assertEqual([source_type for _, source_type in calls], ["user"])
+        self.assertFalse(self.proxy.known.search(kind="wanted", source_type="user"))
+        self.assertEqual(len(second.known(sc.WANTED)), 1)
 
     async def test_duplicate_line_attribution_and_guide_file_isolation(self):
         checker = self.checker()

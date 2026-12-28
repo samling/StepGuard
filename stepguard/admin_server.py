@@ -5,6 +5,8 @@ import asyncio
 import logging
 import signal
 import time
+from contextlib import suppress
+
 import uvicorn
 
 from .admin import create_admin_app
@@ -20,6 +22,7 @@ def build_admin_storage(cfg: AppConfig) -> Storage:
         known_capacity=cfg.storage.known_cache_capacity,
         trace_retention_days=cfg.storage.trace_retention_days,
         max_traces=cfg.storage.max_traces,
+        cache_unused_days=cfg.storage.cache_unused_days,
         jsonl_mirror_path=cfg.storage.jsonl_mirror_path,
     )
 
@@ -38,17 +41,15 @@ async def run_admin_server(cfg: AppConfig):
             access_log=False,
         )
     )
-    admin_srv.install_signal_handlers = lambda: None
+    admin_srv.install_signal_handlers = lambda: None  # pyright: ignore[reportAttributeAccessIssue]
     loop = asyncio.get_running_loop()
 
     def _shutdown():
         admin_srv.should_exit = True
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(NotImplementedError):
             loop.add_signal_handler(sig, _shutdown)
-        except NotImplementedError:
-            pass
 
     logger.info(
         "stepguard admin starting admin=%s:%d db=%s",

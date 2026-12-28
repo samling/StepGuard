@@ -58,36 +58,41 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(st3.known), 0)
             st3.close()
 
-    def test_prune_unused_cache_entries_bumps_revision(self):
+    def test_prune_unused_and_stale_cache_entries_bumps_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "state.sqlite3")
-            st = Storage(db, trace_retention_days=7)
+            st = Storage(db, trace_retention_days=7, cache_unused_days=1)
             self.addCleanup(st.close)
             now = time.time()
-            old = now - 8 * 86400
-            k_old = stable_digest("prune", "old")
-            k_used = stable_digest("prune", "used")
-            k_fresh = stable_digest("prune", "fresh")
-            for key in (k_old, k_used, k_fresh):
+            old_unused = stable_digest("prune", "old-unused")
+            old_used = stable_digest("prune", "old-used")
+            recent_used = stable_digest("prune", "recent-used")
+            fresh_unused = stable_digest("prune", "fresh-unused")
+            for key in (old_unused, old_used, recent_used, fresh_unused):
                 st.known.set_with_meta(key, [], kind="wanted", preview=key)
             conn = st._conn
             assert conn is not None
-            conn.execute("UPDATE known_cache SET touched=?, hits=0 WHERE key=?", (old, k_old))
-            conn.execute("UPDATE known_cache SET touched=?, hits=1 WHERE key=?", (old, k_used))
-            conn.execute("UPDATE known_cache SET touched=? WHERE key=?", (now, k_fresh))
+            conn.execute("UPDATE known_cache SET touched=?, hits=0 WHERE key=?",
+                         (now - 2 * 86400, old_unused))
+            conn.execute("UPDATE known_cache SET touched=?, last_used=?, hits=1 WHERE key=?",
+                         (now - 8 * 86400, now - 8 * 86400, old_used))
+            conn.execute("UPDATE known_cache SET touched=?, last_used=?, hits=1 WHERE key=?",
+                         (now - 2 * 86400, now - 2 * 86400, recent_used))
             conn.commit()
             revision = st._read_cache_revision()
 
             st.prune()
 
             self.assertGreater(st._read_cache_revision(), revision)
-            self.assertFalse(st.known.has_quiet(k_old))
-            self.assertTrue(st.known.has_quiet(k_used))
-            self.assertTrue(st.known.has_quiet(k_fresh))
-            reopened = Storage(db, trace_retention_days=7)
+            self.assertFalse(st.known.has_quiet(old_unused))
+            self.assertFalse(st.known.has_quiet(old_used))
+            self.assertTrue(st.known.has_quiet(recent_used))
+            self.assertTrue(st.known.has_quiet(fresh_unused))
+            reopened = Storage(db, trace_retention_days=7, cache_unused_days=1)
             self.addCleanup(reopened.close)
-            self.assertFalse(reopened.known.has_quiet(k_old))
-            self.assertTrue(reopened.known.has_quiet(k_used))
+            self.assertFalse(reopened.known.has_quiet(old_unused))
+            self.assertFalse(reopened.known.has_quiet(old_used))
+            self.assertTrue(reopened.known.has_quiet(recent_used))
 
     def test_lookup_keys_updates_many_hit_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
