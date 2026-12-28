@@ -173,6 +173,8 @@ The console defaults to **Live**. It updates on new events and checks for change
 3. Select a row to see the matching traces.
 4. Select **Inspect**. **Ignored Instructions** lists the rules the model missed in its original proposal. Compare that proposal with the replacement to see what changed.
 
+**Proposed Calls** and **Replacement Calls** show each tool’s arguments with the original line breaks and indentation. Select **Raw JSON** to see the stored call list. StepGuard saves up to 1,500 characters of arguments per call.
+
 | Status | Meaning |
 | --- | --- |
 | **PASS** | The check found no violation. |

@@ -32,7 +32,7 @@
     margin: 0; background: var(--bg); color: var(--text);
     font-family: var(--sans); font-size: 13.5px; line-height: 1.45;
   }
-  header {
+  body > header {
     position: sticky; top: 0; z-index: 20;
     background: rgba(24, 24, 37, 0.94); backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--border);
@@ -135,6 +135,17 @@
     padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; overflow-x: auto;
     white-space: pre-wrap; word-break: break-word; margin: 6px 0; color: var(--text);
   }
+  .calls-heading { display: flex; align-items: center; justify-content: space-between; margin: 16px 0 6px; }
+  .calls-heading .btn { font-size: 11.5px; padding: 3px 8px; }
+  .tool-name { color: var(--blue); }
+  .tool-call { margin: 8px 0; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); overflow-wrap: anywhere; }
+  .tool-call header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; background: var(--surface0); border-radius: 7px 7px 0 0; }
+  .tool-call .call-index { margin-left: auto; color: var(--subtext); font-size: 11px; }
+  .tool-call dl { margin: 0; padding: 0 10px; }
+  .tool-call dt { padding-top: 8px; color: var(--teal); }
+  .tool-call dd { margin: 3px 0 0; padding-bottom: 8px; white-space: pre-wrap; tab-size: 4; }
+  .tool-call dd + dt { border-top: 1px solid var(--border); }
+  .call-note { color: var(--yellow); font-size: 11.5px; }
   .rule-hit {
     background: rgba(243,139,168,0.08); border: 1px solid rgba(243,139,168,0.28);
     border-radius: 6px; padding: 7px 10px; margin: 6px 0; font-size: 12.5px;
@@ -483,6 +494,93 @@ function callsPreview(r) {
   return calls.map((c) => `<span class="mono">${esc(c[0])}</span>`).join(", ");
 }
 
+function callArguments(raw) {
+  // Decode the argument envelope exactly once. Source code can itself contain JSON or literal escapes.
+  let args = raw, truncated = false;
+  if (typeof raw === "string") {
+    try {
+      args = JSON.parse(raw);
+    } catch {
+      // shown() stores at most 1,500 Unicode characters. A long write often ends inside a string.
+      truncated = [...raw].length === 1500;
+      if (truncated && raw.trimStart().startsWith("{")) {
+        try {
+          const prefix = raw.replace(/(?<!\\)((?:\\\\)*)\\(?:u[\da-f]{0,3})?$/i, "$1");
+          args = JSON.parse(prefix + '"}');
+        } catch {
+          // A key or nested object may be incomplete. Show the available fragment as text.
+          args = raw.replace(/\\["\\nrt]/g, escape => JSON.parse(`"${escape}"`));
+        }
+      }
+    }
+  }
+  const fields = [];
+  function add(key, value, depth) {
+    if (value && typeof value === "object" && depth < 6 && Object.keys(value).length) {
+      for (const [name, child] of Object.entries(value)) {
+        const path = Array.isArray(value) ? `${key}[${name}]` : key ? `${key}.${name}` : name;
+        add(path, child, depth + 1);
+      }
+    } else {
+      const text = typeof value === "string" && value !== "" ? value : JSON.stringify(value, null, 2);
+      fields.push([key || "arguments", text ?? ""]);
+    }
+  }
+  add("", args, 0);
+  return {fields, truncated};
+}
+
+function renderCalls(calls) {
+  return calls.map(([name, raw], i) => {
+    const {fields, truncated} = callArguments(raw);
+    return `<section class="tool-call">
+      <header><strong class="mono tool-name">${esc(name)}</strong>
+        ${truncated ? '<span class="call-note">Truncated at 1,500 characters</span>' : ""}
+        ${calls.length > 1 ? `<span class="call-index">${i + 1} / ${calls.length}</span>` : ""}
+      </header>
+      <dl class="mono">${fields.map(([key, text]) => `<dt>${esc(key)}</dt><dd>${esc(text)}</dd>`).join("")}</dl>
+    </section>`;
+  }).join("");
+}
+
+function renderCallPreview(calls, limit) {
+  if (!calls?.length) return "";
+  const lines = [];
+  for (const [name, raw] of calls) {
+    const {fields, truncated} = callArguments(raw);
+    const args = fields.map(([key, text]) => `${key}:${text.includes("\n") ? "\n" : " "}${text}`);
+    const line = `${name}  ${args.join("\n")}${truncated ? " … [truncated]" : ""}`;
+    const preview = line.split("\n", 8).join("\n").slice(0, limit);
+    lines.push(esc(preview));
+    limit -= preview.length;
+    if (preview.length < line.length || (limit <= 0 && lines.length < calls.length)) {
+      lines.push('<span class="call-note">… Inspect for more</span>');
+      break;
+    }
+  }
+  return `<div class="codebox">${lines.join("\n")}</div>`;
+}
+
+function callSection(title, calls) {
+  if (!calls?.length) return "";
+  return `<section class="call-section">
+    <h4 class="calls-heading">${esc(title)}<button class="btn" type="button" aria-pressed="false">Raw JSON</button></h4>
+    <div class="formatted-calls">${renderCalls(calls)}</div>
+    <div hidden class="codebox">${esc(JSON.stringify(calls, null, 2))}</div>
+  </section>`;
+}
+
+document.getElementById("drawer-body").addEventListener("click", event => {
+  const button = event.target.closest(".calls-heading button");
+  if (!button) return;
+  const section = button.closest(".call-section");
+  const raw = button.getAttribute("aria-pressed") !== "true";
+  button.setAttribute("aria-pressed", String(raw));
+  button.classList.toggle("active", raw);
+  section.querySelector(".formatted-calls").hidden = raw;
+  section.querySelector(".codebox").hidden = !raw;
+});
+
 function updateSelect(id, values, label) {
   const el = document.getElementById(id);
   const cur = el.value;
@@ -798,8 +896,7 @@ async function loadSessionsAndTraces() {
   tl.innerHTML = ordered.map((t) => {
     const cls = t.broken_count > 0 ? (t.overruled ? "overruled" : "refused") : "passed";
     const rulesHtml = (t.broken_lines || []).map(line => renderRuleHit(t, line)).join("");
-    const callsHtml = (t.calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
-    const secondHtml = (t.second_calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
+    const secondHtml = renderCallPreview(t.second_calls, 500);
     return `
       <div class="step-card ${cls}">
         <div class="step-head">
@@ -810,10 +907,10 @@ async function loadSessionsAndTraces() {
           <span class="right">${fmtTime(t.created_at)} · check ${fmtMs(t.check_ms)} · total ${fmtMs(t.total_ms)}${t.hidden_retry_tokens ? ` · +${fmtNum(t.hidden_retry_tokens)} hidden tok` : ""}</span>
           <button class="btn" style="padding:2px 8px;font-size:11px" onclick="openTrace(${t.id})">Inspect</button>
         </div>
-        ${callsHtml ? `<div class="codebox">${esc(callsHtml.slice(0, 600))}</div>` : ""}
+        ${renderCallPreview(t.calls, 600)}
         ${t.answer_preview ? `<div class="codebox">${esc(t.answer_preview.slice(0, 400))}</div>` : ""}
         ${rulesHtml}
-        ${secondHtml ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement calls:</div><div class="codebox">${esc(secondHtml.slice(0, 500))}</div>` : ""}
+        ${secondHtml ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement calls:</div>${secondHtml}` : ""}
         ${t.second_text_preview ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement answer:</div><div class="codebox">${esc(t.second_text_preview.slice(0, 400))}</div>` : ""}
       </div>`;
   }).join("");
@@ -975,7 +1072,7 @@ async function openTrace(id) {
       <div><div class="k">KNOWN Cache</div><div class="v">${t.known_hits} hits / ${t.known_misses} misses</div></div>
     </div>
     <div style="font-size:12px;color:var(--subtext);margin-bottom:8px">Session: <span class="mono">${esc(t.session_label)}</span></div>
-    ${t.calls && t.calls.length ? `<h4>Proposed Calls</h4><div class="codebox">${esc(JSON.stringify(t.calls, null, 2))}</div>` : ""}
+    ${callSection("Proposed Calls", t.calls)}
     ${t.answer_preview ? `<h4>Held Answer</h4><div class="codebox">${esc(t.answer_preview)}</div>` : ""}
     ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
@@ -984,7 +1081,7 @@ async function openTrace(id) {
         <td class="num">${fmtNum(u.prompt_tokens)}</td><td class="num">${fmtNum(u.cached_tokens)}</td>
         <td class="num">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
     ${t.why && t.why.length ? `<h4>Classifier Verdicts (raw why)</h4><div class="codebox">${esc(JSON.stringify(t.why, null, 2))}</div>` : ""}
-    ${t.second_calls ? `<h4>Replacement Calls</h4><div class="codebox">${esc(JSON.stringify(t.second_calls, null, 2))}</div>` : ""}
+    ${callSection("Replacement Calls", t.second_calls)}
     ${t.second_text_preview ? `<h4>Replacement Answer</h4><div class="codebox">${esc(t.second_text_preview)}</div>` : ""}
     ${t.error ? `<h4>Error</h4><div class="codebox" style="color:var(--red)">${esc(t.error)}</div>` : ""}
   `;
