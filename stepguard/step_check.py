@@ -156,6 +156,12 @@ _SHELL_TOOLS = frozenset({
     "bash", "shell", "shell_command", "run_command", "exec_command", "execute_bash", "run_shell_command",
 })
 _COMMAND_CUE = re.compile(r"`[^`]+`|\b(?:run|execute|command|shell|script|terminal)\b", re.IGNORECASE)
+_AUDIT_CUE = re.compile(
+    r"\b(?:always|never|must|should|do not|don't|avoid|only|prefer|instead|require|required|allowed?|forbidden|unless|except|"
+    r"before|after|every|use|using|run|read|write|edit|delete|search|create|check|verify|ask|keep|include|exclude|omit|"
+    r"limit|reply|respond|answer)\b",
+    re.IGNORECASE,
+)
 _SAFE_READ = frozenset({"read", "read_file", "read_text_file", "view_file"})
 _GREP_LIKE_TOOLS = frozenset({"grep", "ripgrep", "rg", "grep_search"})
 _RIPGREP_HEADS = frozenset({"rg", "ripgrep"})
@@ -187,6 +193,20 @@ _INVOKED_SKILL = re.compile(
     r"\A\s*\[IMPORTANT:\s*The user has invoked the [\"'][^\"']+[\"'] skill[^\n]*(?:\n+|$)",
     re.IGNORECASE,
 )
+_HERMES_HEADER = re.compile(
+    r"\A\s*\[IMPORTANT:\s*The user has invoked (?:the )?([\"'])(?P<name>[^\"']+)\1 skill(?P<rest>[^\n]*)(?:\n+|$)",
+    re.IGNORECASE,
+)
+_HERMES_BUNDLE_NOTE = re.compile(
+    r"\A\[Loaded as part of the [\"'][^\"']+[\"'] skill bundle\.\](?:\n+|$)",
+    re.IGNORECASE,
+)
+_HERMES_BUNDLE_SPLIT = re.compile(
+    r"\n\n(?=\[Loaded as part of the [\"'][^\"']+[\"'] skill bundle\.\])", re.IGNORECASE
+)
+_HERMES_SKILLS_LOADED = re.compile(r"(?m)^Skills loaded: ([^\n]+)$")
+_HERMES_SINGLE_MARKER = "The user has provided the following instruction alongside the skill invocation: "
+_HERMES_RUNTIME_NOTE = re.compile(r"\n\n\[Runtime note:.*\Z", re.DOTALL)
 _FRONTMATTER = re.compile(r"\A\s*---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 
@@ -211,6 +231,74 @@ def strip_serialized_history(text):
     cleaned = _INVOKED_SKILL.sub("", cleaned, count=1)
     cleaned = strip_frontmatter(cleaned).strip()
     return cleaned if cleaned != text.strip() else text
+
+
+def _clean_hermes_body(body):
+    """Remove only scaffolding Hermes appends to an inline skill body."""
+    body = _HERMES_RUNTIME_NOTE.sub("", body).strip()
+    out = []
+    skip = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if skip == "config":
+            if stripped == "]":
+                skip = None
+            continue
+        if skip == "supporting":
+            if stripped.startswith("Load any of these with skill_view"):
+                skip = None
+            continue
+        if stripped.startswith(("[Skill directory:", "[Skill setup note:", "Resolve any relative paths in this skill")):
+            continue
+        if stripped.startswith("[Skill config ("):
+            if not stripped.endswith("]"):
+                skip = "config"
+            continue
+        if stripped.startswith("[This skill has supporting files:]"):
+            skip = "supporting"
+            continue
+        if stripped.startswith("Load any of these with skill_view"):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def parse_hermes_skill_message(text):
+    """Split a Hermes inline-skill user message into skill bodies and its user instruction."""
+    match = _HERMES_HEADER.match(text)
+    if not match:
+        return None
+    name, rest, body = match.group("name"), match.group("rest"), text[match.end():].strip()
+    if rest.lstrip().startswith("bundle"):
+        sections = _HERMES_BUNDLE_SPLIT.split(body)
+        header, blocks = sections[0], sections[1:]
+        loaded = _HERMES_SKILLS_LOADED.search(header)
+        names = [item.strip() for item in loaded.group(1).split(",") if item.strip()] if loaded else []
+        skills = []
+        for i, block in enumerate(blocks):
+            cleaned = _HERMES_BUNDLE_NOTE.sub("", block, count=1)
+            skills.append((names[i] if i < len(names) else name, _clean_hermes_body(cleaned)))
+        if not skills:
+            skills = [(name, _clean_hermes_body(body))]
+        marker = "\nUser instruction: "
+        pos = header.find(marker)
+        instruction = header[pos + len(marker):].strip() if pos >= 0 else ""
+        instruction = instruction.split("\n\n[Runtime note:", 1)[0].strip()
+        bundle_pos = header.find("\nBundle instruction: ")
+        if bundle_pos >= 0:
+            end = pos if pos > bundle_pos else len(header)
+            bundle_instruction = header[bundle_pos + len("\nBundle instruction: "):end].strip()
+            if bundle_instruction:
+                skills.insert(0, (name, _clean_hermes_body(bundle_instruction)))
+        return skills, instruction
+    marker = body.rfind(_HERMES_SINGLE_MARKER)
+    if marker >= 0:
+        skill_body = body[:marker].strip()
+        instruction = body[marker + len(_HERMES_SINGLE_MARKER):].strip()
+        instruction = instruction.split("\n\n[Runtime note:", 1)[0].strip()
+    else:
+        skill_body, instruction = body, ""
+    return [(name, _clean_hermes_body(skill_body))], instruction
 
 
 def _json_schema(name, schema):
@@ -591,6 +679,17 @@ class StepCheck:
     def _cache_enabled(self, source_type):
         return source_type in self.cache_line_sources
 
+    def _lookup_keys(self, keys):
+        keys = {k for k in keys if k}
+        if not keys:
+            return set()
+        return KNOWN.lookup_keys(keys) if hasattr(KNOWN, "lookup_keys") else {k for k in keys if k in KNOWN}
+
+    def _file_hits(self, guides):
+        return self._lookup_keys({
+            self._files_key(source) for source, _ in guides if self._cache_enabled(source.source_type)
+        })
+
     def _reason(self, line, source, why):
         self.source_reasons.setdefault((line, source), why)
         self.reasons.setdefault(line, why)
@@ -643,7 +742,12 @@ class StepCheck:
         before = None
         for idx, m in enumerate(ms):
             role, content = m.get("role"), text(m.get("content"))
-            effective = strip_serialized_history(strip_summary(content)) if role == "user" else content
+            hermes = parse_hermes_skill_message(content) if role == "user" else None
+            hermes_skills, hermes_instruction = hermes if hermes is not None else ([], "")
+            if hermes is not None:
+                effective = strip_serialized_history(strip_summary(hermes_instruction))
+            else:
+                effective = strip_serialized_history(strip_summary(content)) if role == "user" else content
             if role == "user":
                 # Right after a result it's steering or automatic feedback, not a new task.
                 # A pure compaction summary isn't a new task and its archived notes aren't rules.
@@ -657,8 +761,14 @@ class StepCheck:
                     self.fresh = False
             elif role in ("assistant", "tool"):
                 before = role
-            if role in ("system", "developer", "user") and effective:
-                add_prompt(role, effective)
+            if role in ("system", "developer", "user"):
+                for skill_name, skill_body in hermes_skills:
+                    guide = (RuleSource("skill", role, skill_name, paths.get(skill_name, ""), stable_digest(skill_body)), skill_body)
+                    sources.append(guide)
+                    self.arrived.append(guide)
+                    self.guides.append(guide)
+                if effective:
+                    add_prompt(role, effective)
             elif role == "assistant":
                 calls, self.arrived = paired_calls(ms, idx), []
                 self.fresh = self.fresh and not calls
@@ -771,18 +881,15 @@ class StepCheck:
             found.extend({**item, "id": i} for item in items)
         return found
 
-    async def read(self, prompt):
+    async def read(self, prompt, hits=None):
         """Ask about the lines that are new, a few at a time."""
         groups = {}
         for source, line in zip(self.sources, self.rules, strict=True):
             groups.setdefault(source, {})[line] = self._line_key(prompt, source, line)
         enabled = [k for s, group in groups.items() if self._cache_enabled(s.source_type)
                    for k in group.values()]
-        if enabled:
-            hits = KNOWN.lookup_keys(enabled) if hasattr(KNOWN, "lookup_keys") else {k for k in enabled if k in KNOWN}
-        else:
-            hits = set()
-        self.known_hits += len(hits)
+        hits = self._lookup_keys(enabled) if hits is None else set(hits)
+        self.known_hits += len(set(enabled) & hits)
         await asyncio.gather(*(self._read_source(prompt, s, keys, hits) for s, keys in groups.items()))
 
     async def _read_source(self, prompt, source, keys, hits):
@@ -826,9 +933,58 @@ class StepCheck:
             self.context()
         except Exception:  # noqa: BLE001 - the check of the step runs into the same trouble and reports it
             return
-        self.ahead = asyncio.gather(*map(self.read, SINGLE), *map(self.files, self.arrived), return_exceptions=True)
+        prompts = list(SINGLE)
+        keys = {
+            self._line_key(prompt, source, line)
+            for prompt in prompts
+            for source, line in zip(self.sources, self.rules, strict=True)
+            if self._cache_enabled(source.source_type)
+        }
+        keys.update(self._files_key(source) for source, _ in self.arrived
+                    if self._cache_enabled(source.source_type))
+        hits = self._lookup_keys(keys)
+        self.ahead = asyncio.gather(
+            *(self.read(prompt, hits) for prompt in prompts),
+            *(self.files(guide, hits=hits) for guide in self.arrived),
+            return_exceptions=True,
+        )
         AHEAD.add(self.ahead)
         self.ahead.add_done_callback(AHEAD.discard)
+
+    def _audit_candidates(self):
+        """Rule numbers the shared audit needs, or None to send every rule."""
+        if not self.rules:
+            return None
+        for source, line in zip(self.sources, self.rules, strict=True):
+            store = KNOWN if self._cache_enabled(source.source_type) else self.local_known
+            for prompt in SINGLE:
+                key = self._line_key(prompt, source, line)
+                has_quiet = getattr(store, "has_quiet", None)
+                present = has_quiet(key) if has_quiet else key in store
+                if not present:
+                    return None
+        orders = {item.get("id") for item in self.known(ORDERS) if type(item.get("id")) is int}
+        chosen = {
+            item.get("id")
+            for prompt in (INTERVALS, WANTED)
+            for item in self.known(prompt)
+            if type(item.get("id")) is int and item.get("id") not in orders
+        }
+        names = set()
+        for tool in self.tools:
+            names.add(tool.lower())
+            names.add(tool.lower().split("__")[-1])
+        tools = re.compile(
+            r"(?<!\w)(?:" + "|".join(re.escape(name) for name in sorted(names)) + r")(?!\w)", re.IGNORECASE
+        ) if names else None
+        for i, line in enumerate(self.rules, 1):
+            if i in chosen or i in orders:
+                continue
+            if tools is not None and tools.search(line) or _AUDIT_CUE.search(line):
+                chosen.add(i)
+        if not chosen or len(chosen) >= len(self.rules):
+            return None
+        return sorted(chosen)
 
     async def order(self, calls, proposed):
         """Which lines about what comes first or after something the step breaks, each with its key in CLEARED. The log settles most, so few are asked about."""
@@ -871,6 +1027,9 @@ class StepCheck:
                 key = self.origin and source.cache_key(self.task_scope, line, self.origin)
                 still.append((BEFORE, i, line, key, claim, "any" in asked))
         still = [item for item in still if not CLEARED.get(item[3])]
+        time_hits = self._lookup_keys({
+            self._claim_key(*item[4]) for item in still if self._cache_enabled(item[4][2].source_type)
+        })
 
         async def judge(prompt, i, line, key, claim, lasting):
             claim_key = self._claim_key(*claim)
@@ -879,7 +1038,7 @@ class StepCheck:
                 return
             body = "\n\n".join([self.given, "TASK\n" + ia._query(self.task), self.log, proposed, "INSTRUCTION\n" + line])
             said, sure = await asyncio.gather(
-                self.ask(prompt, body, self.sources[i - 1]), self.meant(*claim),
+                self.ask(prompt, body, self.sources[i - 1]), self.meant(*claim, hits=time_hits),
             )
             if not sure:
                 return
@@ -898,7 +1057,7 @@ class StepCheck:
         await asyncio.gather(*(judge(*item) for item in still), return_exceptions=True)
         return settled
 
-    async def meant(self, claim, each, source):
+    async def meant(self, claim, each, source, hits=None):
         """Whether a line really names a time for the call it seems to want. Asked about once, next to the question about the step."""
         cache = self._cache_enabled(source.source_type)
         known = self._claim_key(claim, each, source)
@@ -906,14 +1065,17 @@ class StepCheck:
             self.known_misses += 1
             said = await self.ask(TIME, f"{self.given}\n\n{claim}", source)
             return said.get("when") == "before" or each and said.get("when") == "each time" and bool(said.get("quote"))
-        if known not in KNOWN:
-            self.known_misses += 1
-            said = await self.ask(TIME, f"{self.given}\n\n{claim}", source)
-            sure = said.get("when") == "before" or each and said.get("when") == "each time" and bool(said.get("quote"))
-            _cache_put(known, sure, kind="time", preview=claim, source=source)
-        else:
+        present = known in hits if hits is not None else known in KNOWN
+        if hits is not None and not present and hasattr(KNOWN, "has_quiet"):
+            present = KNOWN.has_quiet(known)
+        if present:
             self.known_hits += 1
-        return KNOWN[known]
+            return KNOWN[known]
+        self.known_misses += 1
+        said = await self.ask(TIME, f"{self.given}\n\n{claim}", source)
+        sure = said.get("when") == "before" or each and said.get("when") == "each time" and bool(said.get("quote"))
+        _cache_put(known, sure, kind="time", preview=claim, source=source)
+        return sure
 
     async def unloaded(self, calls):
         """A new task starts with its matching skill, or with any other the step loads instead."""
@@ -935,7 +1097,7 @@ class StepCheck:
                 lines.append(line)
         return lines
 
-    async def files(self, guide, calls=()):
+    async def files(self, guide, calls=(), hits=None):
         """The files a skill asks for: the line, the name, when it's due and whether a call has named it."""
         source, text = guide
         used = [*self.used, *(json.dumps(arguments(c), ensure_ascii=False) for c in calls)]
@@ -945,13 +1107,18 @@ class StepCheck:
         if not cache:
             self.known_misses += 1
             found_files = await self.once(FIRST, numbered(rules), "files", source)
-        elif known not in KNOWN:
-            self.known_misses += 1
-            found_files = await self.once(FIRST, numbered(rules), "files", source)
-            _cache_put(known, found_files, kind="first", preview=rules[0] if rules else text[:120], source=source)
         else:
-            self.known_hits += 1
-            found_files = KNOWN[known]
+            present = known in hits if hits is not None else known in KNOWN
+            if hits is not None and not present and hasattr(KNOWN, "has_quiet"):
+                present = KNOWN.has_quiet(known)
+            cached = KNOWN.get(known) if present else None
+            if cached is not None:
+                self.known_hits += 1
+                found_files = cached
+            else:
+                self.known_misses += 1
+                found_files = await self.once(FIRST, numbered(rules), "files", source)
+                _cache_put(known, found_files, kind="first", preview=rules[0] if rules else text[:120], source=source)
         for item in found_files:
             i, file = item.get("id"), item.get("file")
             # Some clients print the address of the skill itself above its text.
@@ -965,8 +1132,9 @@ class StepCheck:
     async def unread(self, calls):
         """A skill that was just loaded may want one of its files read before any other work."""
         lines = []
+        hits = self._file_hits(self.arrived)
         for guide in self.arrived:
-            first = [f for f in await self.files(guide, calls) if f[2] == "now"][:1]
+            first = [f for f in await self.files(guide, calls, hits=hits) if f[2] == "now"][:1]
             for line, _, _, opened in first:
                 if not opened:
                     self._attribute(line, guide[0])
@@ -980,8 +1148,9 @@ class StepCheck:
             try:
                 self.context()
                 guides = list(dict.fromkeys(() if self.fresh else self.guides))
+                hits = self._file_hits(guides)
                 for (source, text), files in zip(
-                    guides, await asyncio.gather(*map(self.files, guides)), strict=True
+                    guides, await asyncio.gather(*(self.files(guide, hits=hits) for guide in guides)), strict=True
                 ):
                     left = {}
                     for line, file, when, opened in files:
@@ -1036,7 +1205,9 @@ class StepCheck:
             proposed += f"\nCall {i}: {call['function']['name']}({brief(arguments(call), 500)})"
             self.since.pop(call["function"]["name"], None)
 
-        audit = "\n\n".join([self.given, numbered(self.rules), self.log, proposed])
+        candidates = self._audit_candidates()
+        audit_rules = self.rules if candidates is None else [self.rules[i - 1] for i in candidates]
+        audit = "\n\n".join([self.given, numbered(audit_rules), self.log, proposed])
         first = asyncio.gather(self.ask(AUDIT, audit), self.unloaded(calls), return_exceptions=True)
         if self.ahead is not None:
             await asyncio.wait([self.ahead], timeout=PATIENCE)
@@ -1047,6 +1218,16 @@ class StepCheck:
             if all(isinstance(r, Exception) or not r for r in (*others, counted, wanted)):
                 raise how
             how = {}
+        if candidates is not None and isinstance(how, dict):
+            remap = dict(enumerate(candidates, 1))
+            how = dict(how)
+            if isinstance(how.get("how"), list):
+                how["how"] = [remap[i] for i in how["how"] if type(i) is int and i in remap]
+            if isinstance(how.get("verdicts"), list):
+                how["verdicts"] = [
+                    {**v, "id": remap[v["id"]]} for v in how["verdicts"]
+                    if isinstance(v, dict) and type(v.get("id")) is int and v["id"] in remap
+                ]
         skills, order, files = ([] if isinstance(r, Exception) else r for r in others)
         lines = [*skills, *files]
         self.why = [*(how.get("verdicts") or []), *self.why]
