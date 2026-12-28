@@ -190,12 +190,13 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
         }
 
     async def get_cache(request: Request):
-        cached = set(storage.known.skills())
+        cached = storage.known.skill_counts()
         traces = storage.latest_skill_traces()
         return JSONResponse(
             {
                 "stats": storage.known.stats(),
-                "skills": sorted(cached.union(traces)),
+                "skills": sorted(cached.keys() | traces.keys()),
+                "skill_counts": cached,
                 "trace_only": {name: trace for name, trace in traces.items() if name not in cached},
                 "entries": storage.known.search(
                     **cache_filters(request),
@@ -358,6 +359,11 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
         storage.known.clear()
         return JSONResponse({"cleared": before})
 
+    async def clear_legacy(request: Request):
+        if request.query_params:
+            return JSONResponse({"error": "Legacy cleanup always covers all legacy entries."}, status_code=400)
+        return JSONResponse({"cleared": storage.known.clear_legacy()})
+
     async def metrics(_request: Request):
         return PlainTextResponse(storage.prometheus_text(), media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -438,6 +444,7 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
             Route("/api/cache", get_cache, methods=["GET"]),
             Route("/api/cache/{key:str}/skill", label_skill, methods=["PUT"]),
             Route("/api/cache/skill", invalidate_skill, methods=["DELETE"]),
+            Route("/api/cache/legacy/all", clear_legacy, methods=["DELETE"]),
             Route("/api/cache/{key:str}", delete_cache_key, methods=["DELETE"]),
             Route("/api/cache", clear_cache, methods=["DELETE"]),
             Route("/api/export", export_data, methods=["GET"]),

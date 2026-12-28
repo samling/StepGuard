@@ -255,6 +255,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
                 tid = self.proxy.record_trace({"broken_lines": [LINE], "rule_sources": {LINE: [catalog]}})
             result = (await client.get("/api/cache?skill=canvas-design&non_empty=1")).json()
             self.assertEqual(result["skills"], ["canvas-design"])
+            self.assertEqual(result["skill_counts"], {})
             self.assertEqual(result["trace_only"], {"canvas-design": {"id": tid, "source_type": "catalog"}})
             self.assertEqual(result["entries"], [])
             self.assertEqual((await client.get(f"/api/traces/{tid}")).json()["broken_lines"], [LINE])
@@ -274,6 +275,50 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             data = (await client.get("/api/cache")).json()
             self.assertEqual(data["skills"], ["alpha", "beta", "canvas-design"])
             self.assertEqual(data["trace_only"]["alpha"], {"id": sid, "source_type": "reference"})
+
+    async def test_current_cache_and_legacy_cleanup_are_independent(self):
+        admin = Storage(self.path)
+        self.addCleanup(admin.close)
+        app = create_admin_app(AppConfig(), admin)
+        st = self.proxy
+        await self.checker().read(sc.WANTED)
+        st.known.set_with_meta("old", [{"tools": ["bash"]}], "wanted", LINE)
+        st.known.set_with_meta("empty", [], "orders", LINE)
+        st.known.label_legacy("old", "alpha")
+        st.known.label_legacy("empty", "docs")
+        tid = st.record_trace({"broken_lines": [LINE]})
+        st.label_legacy_rule(tid, LINE, "alpha")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://admin") as client:
+            data = (await client.get("/api/cache?source_type=current")).json()
+            self.assertEqual(len(data["entries"]), 9)
+            self.assertEqual(data["stats"]["legacy"], 2)
+            self.assertEqual(data["stats"]["current_non_empty"], 0)
+            self.assertEqual(data["stats"]["non_empty"], 1)
+            self.assertEqual(data["skill_counts"], {"alpha": 4, "beta": 2, "docs": 0})
+            exported = (await client.get("/api/export/cache.json?source_type=current")).json()["cache"]
+            self.assertEqual(exported, data["entries"])
+            result = (await client.delete("/api/cache/skill?skill=alpha")).json()
+            self.assertEqual(result["cleared"], 4)
+            self.assertTrue(st.sync_known())
+            self.assertEqual(st.known.search(skill="alpha")[0]["key"], "old")
+            again = self.checker()
+            await again.read(sc.WANTED)
+            self.assertEqual(again.known_misses, 4)
+            self.assertEqual(again.known_hits, 5)
+            legacy = (await client.get("/api/cache?source_type=legacy&non_empty=1")).json()
+            self.assertEqual([e["key"] for e in legacy["entries"]], ["old"])
+            self.assertEqual(legacy["entries"][0]["hits"], 0)
+            before = st.known.search(source_type="current")
+            url = "/api/cache/legacy/all"
+            self.assertEqual((await client.delete(url + "?skill=alpha")).status_code, 400)
+            self.assertEqual((await client.delete(url)).json(), {"cleared": 2})
+            self.assertTrue(st.sync_known())
+            self.assertFalse(st.known.has_quiet("old"))
+            self.assertFalse(st.known.search(source_type="legacy"))
+            self.assertEqual(st.known.search(source_type="current"), before)
+            self.assertEqual(st.count_traces(skill="alpha"), 1)
+            self.assertEqual((await client.delete(url)).json(), {"cleared": 0})
+            self.assertFalse(st.sync_known())
 
     async def test_trace_sources_survive_cache_changes(self):
         for name in ("alpha", "beta"):

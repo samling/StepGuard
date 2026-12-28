@@ -188,10 +188,10 @@ The skill view counts each refused trace once per affected skill. If the model o
 
 Look for **Skill:** beside the instruction in **Sessions & Traces** or **Cache Inspector**. StepGuard records the name from a recognized skill load, a reference file, or a leading `<skill>` or `<skill_content>` block. A skill catalog alone does not tell StepGuard which skill supplied a particular instruction.
 
-**Legacy · Unknown source** means the record predates source tracking. If you know the skill, select **Assign skill** beside that instruction. Enter the skill name. Select **Save**. Use **Edit skill** to change or remove the label.
+**Legacy · Unknown source** on a trace means StepGuard recorded that event before it tracked sources. If you know the skill, select **Assign skill** beside that instruction. Enter the skill name. Select **Save**. Use **Edit skill** to change or remove the label.
 
 - A trace label applies to one instruction in one trace. It appears in **Top Refusals** and trace exports.
-- A cache label applies to one legacy entry. You can filter and invalidate that entry by skill.
+- A cache label lets you find one inactive legacy entry by skill.
 - Manual labels never change enforcement or assign a skill to other records with identical text.
 
 **How much did the check cost?** The trace shows classifier calls and tokens by source. **Shared** covers checks across sources, such as the review of the complete proposal. Hidden retry tokens come from the discarded attempt. Use **Overview** for totals because several rules can share a trace or classifier call.
@@ -206,7 +206,13 @@ In **Cache Inspector**, select a skill to see its guide and reference files. Cle
 
 **Traces only** lists skills that appear in retained traces but have no cached entries. For example, StepGuard can request a skill from the catalog before the model loads the guide. Select the skill to inspect its latest trace.
 
-**Invalidate** removes one entry. **Invalidate skill** removes all versions and references for the selected skill, including entries that other filters hide. The proxy reloads the cache on the next request. Existing traces retain their source information.
+### When to clear a cached result
+
+If StepGuard misreads an instruction, select **Invalidate** on that row. If the problem affects several instructions in a skill, select its name under **Cached skills** and choose **Clear skill cache**. The count includes all versions and references, even those outside the current filters. StepGuard classifies each instruction again on next use. Editing the guide already gives it a new cache key.
+
+**Clear skill cache** appears only for skills with current entries. A catalog request, a trace or a manual label alone gives StepGuard nothing to refresh.
+
+**Current sources** hides legacy entries by default. StepGuard never uses legacy results for checks or reclassifies them in place. If the instruction appears again, StepGuard uses its source to look up or create a separate result. To free space, select **Legacy (inactive)** and **All skills**, then **Remove all legacy entries**. This optional cleanup removes legacy cache labels too. It keeps current entries, traces and trace labels.
 
 <details>
 <summary>What makes a cache entry distinct?</summary>
@@ -367,10 +373,11 @@ curl -N http://127.0.0.1:4011/api/stream
 | `GET /api/traces` | Filter by `route`, `model`, `client`, `session_id`, `only_refused`, `rule`, `skill`, or `source_id`. |
 | `GET /api/traces/{id}` | Inspect the proposal, rule sources, classifier results, and retry. |
 | `PUT /api/traces/{id}/skill` | Label one legacy instruction with `{"line":"exact instruction","skill":"review"}`. Use an empty skill name to remove the label. |
-| `GET /api/cache` | Filter entries with `q`, `kind`, `skill`, `source_type`, `non_empty`, or `limit`. |
+| `GET /api/cache` | Filter entries with `q`, `kind`, `skill`, `source_type`, `non_empty`, or `limit`. Use `source_type=current` to exclude legacy entries or `source_type=legacy` to see only those entries. |
 | `PUT /api/cache/{key}/skill` | Label one legacy cache entry with `{"skill":"review"}`. Use an empty skill name to remove the label. |
 | `DELETE /api/cache/{key}` | Remove one cached result. |
-| `DELETE /api/cache/skill?skill=NAME` | Remove all versions and references for one skill. |
+| `DELETE /api/cache/skill?skill=NAME` | Remove all versions and references for one skill. Keep legacy entries. |
+| `DELETE /api/cache/legacy/all` | Remove all inactive legacy cache entries and their cache labels. Keep current entries and trace history. |
 | `DELETE /api/cache` | Clear the entire cache. |
 | `GET /api/export/{dataset}` | Export `traces`, `sessions`, `cache`, `rules`, or `summary`. Choose `format=csv`, `format=json`, or `format=jsonl`. |
 | `GET /api/stream` | Receive new trace and cache events over SSE. |

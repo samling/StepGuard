@@ -337,13 +337,14 @@
       <div class="toolbar">
         <input type="search" id="cache-q" placeholder="Search rules, values, skills or paths…" style="min-width:250px" />
         <select id="cache-source" aria-label="Source type">
-          <option value="">All sources</option>
+          <option value="current">Current sources</option>
           <option value="system">System</option>
           <option value="developer">Developer</option>
           <option value="user">User</option>
           <option value="skill">Skill</option>
           <option value="reference">Reference</option>
-          <option value="legacy">Legacy</option>
+          <option value="legacy">Legacy (inactive)</option>
+          <option value="">All sources including legacy</option>
         </select>
         <select id="cache-skill" aria-label="Skill"><option value="">All skills</option></select>
         <select id="cache-kind">
@@ -365,11 +366,13 @@
           <option value="json">JSON</option>
         </select>
         <button class="btn" id="btn-cache-export">Export cache</button>
-        <button class="btn danger" id="btn-skill-clear" disabled>Invalidate skill</button>
+        <button class="btn danger" id="btn-skill-clear" aria-describedby="cache-hint" hidden disabled>Clear skill cache</button>
+        <button class="btn danger" id="btn-legacy-clear" aria-describedby="legacy-hint" hidden>Remove all legacy entries</button>
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
       <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
-      <div class="skill-hint">The skill list includes cached entries and retained traces. For older entries, use <strong>Assign skill</strong> to add a manual label.</div>
+      <div class="skill-hint" id="cache-hint"></div>
+      <div class="skill-hint" id="legacy-hint" hidden>StepGuard never uses legacy entries for checks. If it sees the instruction again, it classifies it separately with its source. Removing legacy entries keeps current results and trace history.</div>
       <div id="cache-table-wrap"></div>
     </div>
   </section>
@@ -596,7 +599,7 @@ function renderKPIs(s) {
     { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} answer holds`, color: s.refusal_rate > 0.3 ? "var(--peach)" : "var(--text)" },
     { label: "Model Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} overruled of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
     { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p90 ${fmtMs(s.check_ms.p90)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
-    { label: "KNOWN Cache", val: fmtNum(s.cache.size), sub: `hit rate ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.non_empty)} active rules`, color: "var(--green)" },
+    { label: "Current cache entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit rate ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} non-empty`, color: "var(--green)" },
     { label: "Tokens (Main / Hidden / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hidden retry ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
   ];
   document.getElementById("kpi-grid").innerHTML = cards.map((c) => `
@@ -679,10 +682,12 @@ function renderLatencyChart(series) {
   svg.innerHTML = out;
 }
 
-function renderSource(s) {
+function renderSource(s, inCache = false) {
   const kind = s.source_type || "legacy";
   const role = s.role && s.role !== kind ? ` · ${esc(s.role)}` : "";
-  const label = kind === "legacy" ? (s.skill ? "Manual · Legacy" : "Legacy · Unknown source") : kind;
+  const label = kind !== "legacy" ? kind : inCache
+    ? (s.skill ? "Legacy · Inactive · Manual label" : "Legacy · Inactive")
+    : "Legacy · Unknown source";
   return `<div class="source">
     <span class="badge ${s.skill ? "b-ans" : "b-dim"}" title="${kind === "legacy" ? "Recorded before source tracking" : esc(kind)}">${esc(label)}${role}</span>
     ${s.skill ? `<strong class="skill-name">Skill: ${esc(s.skill)}</strong>` : ""}
@@ -932,32 +937,71 @@ function cacheFilters() {
 }
 
 let cacheRequest = 0;
+function renderCacheControls(filters, data) {
+  const {skill, source_type: source} = filters;
+  const counts = new Map(Object.entries(data.skill_counts || {}));
+  const traceOnly = new Map(Object.entries(data.trace_only || {}));
+  const select = document.getElementById("cache-skill");
+  const groups = new Map();
+  for (const label of ["Cached skills", "Legacy labels only", "Traces only"]) {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    groups.set(label, group);
+  }
+  for (const name of data.skills) {
+    const group = traceOnly.has(name) ? "Traces only" : counts.get(name) ? "Cached skills" : "Legacy labels only";
+    groups.get(group).append(new Option(name, name));
+  }
+  select.replaceChildren(new Option("All skills", ""));
+  for (const group of groups.values()) {
+    if (group.childElementCount) select.append(group);
+  }
+  if (skill && !data.skills.includes(skill)) select.append(new Option(skill, skill));
+  select.value = skill;
+
+  const legacyView = source === "legacy";
+  const count = counts.get(skill) || 0;
+  const clearSkill = document.getElementById("btn-skill-clear");
+  clearSkill.dataset.skill = skill;
+  clearSkill.hidden = clearSkill.disabled = legacyView || !count;
+  clearSkill.textContent = `Clear skill cache (${fmtNum(count)})`;
+  const hint = document.getElementById("cache-hint");
+  hint.hidden = legacyView || traceOnly.has(skill);
+  if (count) {
+    hint.textContent = `Clear the cache for ${skill} if StepGuard misread its instructions. This covers all versions and references, even those outside the filters. StepGuard checks them again on next use.`;
+  } else if (skill) {
+    hint.textContent = counts.has(skill) ? "This skill has only manual labels. Choose Legacy (inactive) to see them."
+      : "This skill has no cached entries.";
+  } else {
+    hint.textContent = [...counts.values()].some(n => n > 0)
+      ? "Select a cached skill to clear its saved classifications. Edits to a guide automatically get a new cache entry."
+      : "No skill guides or references in the current cache. A skill can appear in a trace before the model loads its guide.";
+  }
+  const legacy = data.stats.legacy;
+  document.getElementById("legacy-hint").hidden = !legacy || (source !== "" && !legacyView);
+  document.getElementById("btn-cache-clear").hidden = legacyView || !!skill;
+  const clearLegacy = document.getElementById("btn-legacy-clear");
+  clearLegacy.hidden = !legacyView || !legacy || !!skill;
+  clearLegacy.textContent = `Remove all legacy entries (${fmtNum(legacy)})`;
+  return traceOnly.get(skill);
+}
+
 async function loadCache() {
   const request = ++cacheRequest;
   const filters = cacheFilters();
   const clearSkill = document.getElementById("btn-skill-clear");
-  if (clearSkill.dataset.skill !== filters.skill) clearSkill.disabled = true;
+  if (clearSkill.dataset.skill !== filters.skill || filters.source_type === "legacy") {
+    clearSkill.hidden = clearSkill.disabled = true;
+  }
+  if (filters.source_type !== "legacy" || filters.skill) document.getElementById("btn-legacy-clear").hidden = true;
+  if (filters.source_type === "legacy" || filters.skill) document.getElementById("btn-cache-clear").hidden = true;
   const res = await fetch(api(`/api/cache?${new URLSearchParams(filters)}&limit=150`));
   const data = await res.json();
   if (request !== cacheRequest) return;
-  const skills = data.skills || [];
-  const traceOnly = new Map(Object.entries(data.trace_only || {}));
-  const trace = traceOnly.get(filters.skill);
-  clearSkill.dataset.skill = filters.skill;
-  clearSkill.disabled = !filters.skill || !!trace || !skills.includes(filters.skill);
-  if (filters.skill && !skills.includes(filters.skill)) skills.push(filters.skill);
-  const select = document.getElementById("cache-skill");
-  const history = document.createElement("optgroup");
-  history.label = "Traces only";
-  select.replaceChildren(new Option("All skills", ""));
-  for (const skill of skills) {
-    (traceOnly.has(skill) ? history : select).append(new Option(skill, skill));
-  }
-  if (history.childElementCount) select.append(history);
-  select.value = filters.skill;
+  const trace = renderCacheControls(filters, data);
   const st = data.stats;
   document.getElementById("cache-summary").textContent =
-    `${data.entries.length} shown · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} total entries · ${fmtNum(st.non_empty)} non-empty · hit rate ${fmtPct(st.hit_rate)}`;
+    `${data.entries.length} shown · ${fmtNum(st.size - st.legacy)} current · ${fmtNum(st.legacy)} legacy (inactive) · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} stored · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
   if (trace && !data.entries.length) {
     const explanation = trace.source_type === "catalog"
@@ -979,13 +1023,13 @@ async function loadCache() {
     <thead><tr><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
     <tbody>${data.entries.map((e) => `
       <tr>
-        <td>${renderSource(e)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
+        <td>${renderSource(e, true)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
         <td><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
         <td class="mono" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
         <td class="mono" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
         <td class="num">${fmtNum(e.hits)}</td>
         <td>${fmtDateTime(e.last_used) || "—"}</td>
-        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">Invalidate</button></td>
+        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
       </tr>`).join("")}
     </tbody></table></div>`;
   wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
@@ -1113,7 +1157,7 @@ function renderLiveTable() {
       <td class="num">${r.step_num}</td>
       <td>${callsPreview(r)}</td>
       <td>${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
-        ? r.rule_sources[line].map(renderSource).join("") : renderSource({})).join("") || "—"}</td>
+        ? r.rule_sources[line].map(s => renderSource(s)).join("") : renderSource({})).join("") || "—"}</td>
       <td class="num">${fmtMs(r.check_ms)}</td>
       <td class="num">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
@@ -1278,21 +1322,36 @@ document.getElementById("cache-kind").addEventListener("change", loadCache);
 document.getElementById("cache-source").addEventListener("change", loadCache);
 document.getElementById("cache-skill").addEventListener("change", loadCache);
 document.getElementById("cache-nonempty").addEventListener("change", loadCache);
-document.getElementById("btn-skill-clear").addEventListener("click", async () => {
-  const { skill } = cacheFilters();
-  if (!skill || !confirm(`Invalidate all versions and reference files for "${skill}", including entries hidden by filters?`)) return;
+document.getElementById("btn-skill-clear").addEventListener("click", async (event) => {
+  const { skill, source_type } = cacheFilters();
+  if (!skill || skill !== event.currentTarget.dataset.skill || source_type === "legacy") return;
+  if (!confirm(`Clear all cached versions and references for "${skill}", including entries hidden by filters? StepGuard will classify them again on next use. Legacy entries and traces stay intact.`)) return;
   const notice = document.getElementById("cache-notice");
   try {
     const res = await fetch(api(`/api/cache/skill?${new URLSearchParams({skill})}`), { method: "DELETE" });
     if (!res.ok) throw new Error();
-    notice.textContent = `Invalidated ${(await res.json()).cleared} entries for ${skill}.`;
+    notice.textContent = `Cleared ${(await res.json()).cleared} entries for ${skill}.`;
   } catch {
     notice.textContent = `Could not confirm invalidation for ${skill}.`;
   }
   loadCache();
 });
+document.getElementById("btn-legacy-clear").addEventListener("click", async () => {
+  const filters = cacheFilters();
+  if (filters.source_type !== "legacy" || filters.skill) return;
+  if (!confirm("Permanently remove ALL legacy cache entries, including hidden entries and their manual labels? Current cache entries, traces and trace labels stay intact.")) return;
+  const notice = document.getElementById("cache-notice");
+  try {
+    const res = await fetch(api("/api/cache/legacy/all"), {method: "DELETE"});
+    if (!res.ok) throw new Error();
+    notice.textContent = `Removed ${(await res.json()).cleared} legacy cache entries.`;
+  } catch {
+    notice.textContent = "Could not confirm removal of legacy entries.";
+  }
+  loadCache();
+});
 document.getElementById("btn-cache-clear").addEventListener("click", async () => {
-  if (!confirm("Clear all cached KNOWN rule classifications? Next steps will re-classify once.")) return;
+  if (!confirm("Clear the entire cache, including all skills, legacy entries and cache labels? StepGuard will classify instructions again on next use.")) return;
   await fetch(api("/api/cache"), { method: "DELETE" });
   loadCache();
 });

@@ -267,10 +267,15 @@ class KnownCache:
         self._notify("clear")
 
     def skills(self):
+        return list(self.skill_counts())
+
+    def skill_counts(self):
+        """Count entries a skill reset can remove. A legacy label alone gives a count of zero."""
         with self._lock:
-            return [r[0] for r in self._conn_fn().execute(
-                "SELECT DISTINCT skill FROM known_cache WHERE skill != '' ORDER BY skill"
-            )]
+            return dict(self._conn_fn().execute(
+                "SELECT skill, SUM(source_type != 'legacy') FROM known_cache "
+                "WHERE skill != '' GROUP BY skill ORDER BY skill"
+            ))
 
     def label_legacy(self, key, skill):
         """Annotate one pre-upgrade entry. Its old key can never satisfy a current lookup."""
@@ -290,21 +295,28 @@ class KnownCache:
         return True
 
     def invalidate_skill(self, skill):
-        """Delete all versions of one skill and its references, including proxy-only writes."""
+        """Keep historical labels separate from the skill's guide and reference cache."""
         if not skill or not skill.strip():
             raise ValueError("A skill name is required")
+        return self._remove_entries(
+            "DELETE FROM known_cache WHERE skill = ? AND source_type != 'legacy'",
+            (skill,), "invalidate_skill", skill,
+        )
+
+    def clear_legacy(self):
+        return self._remove_entries("DELETE FROM known_cache WHERE source_type = 'legacy'", (), "clear_legacy")
+
+    def _remove_entries(self, statement, params, action, skill=""):
         with self._lock:
             conn = self._conn_fn()
             with conn:
-                count = conn.execute("DELETE FROM known_cache WHERE skill = ?", (skill,)).rowcount
+                count = conn.execute(statement, params).rowcount
                 if count:
                     conn.execute("UPDATE cache_revision SET rev=rev+1 WHERE id=1")
-            for key, (_, _, source) in list(self._meta.items()):
-                if source.skill == skill:
-                    self._mem.pop(key, None)
-                    del self._meta[key]
+            if count:
+                self.reload()
         if count:
-            self._notify("invalidate_skill", skill)
+            self._notify(action, skill)
         return count
 
     def search(self, query="", kind="", non_empty_only=False, limit=100, *, skill="", source_type=""):
@@ -320,7 +332,9 @@ class KnownCache:
                 if skill:
                     sql += " AND skill = ?"
                     params.append(skill)
-                if source_type:
+                if source_type == "current":
+                    sql += " AND source_type != 'legacy'"
+                elif source_type:
                     sql += " AND source_type = ?"
                     params.append(source_type)
                 if kfilter:
@@ -354,7 +368,11 @@ class KnownCache:
                 for k in reversed(list(self._mem.keys())):
                     val = self._mem[k]
                     knd, prev, source = self._meta[k]
-                    if (skill and source.skill != skill) or (source_type and source.source_type != source_type):
+                    if skill and source.skill != skill:
+                        continue
+                    if source_type == "current" and source.source_type == "legacy":
+                        continue
+                    if source_type not in ("", "current", source.source_type):
                         continue
                     if kfilter and knd.lower() != kfilter:
                         continue
@@ -371,38 +389,40 @@ class KnownCache:
 
     def stats(self):
         with self._lock:
-            total = len(self._mem)
-            non_empty = sum(1 for v in self._mem.values() if v not in ([], {}, False, None))
-            by_kind = Counter(knd or "unlabeled" for knd, _, _ in self._meta.values())
             hits, misses = self.hits, self.misses
             # In the separate admin process the DB is the source of truth for cache contents.
             conn = self._conn_fn()
+            groups = None
             if conn is not None:
-                try:
+                with suppress(sqlite3.Error):
                     hits, misses = conn.execute("SELECT hits, misses FROM cache_revision WHERE id=1").fetchone()
-                    row = conn.execute(
-                        "SELECT COUNT(*), "
-                        "SUM(CASE WHEN value NOT IN ('[]', '{}', 'false', 'null') THEN 1 ELSE 0 END) "
-                        "FROM known_cache"
-                    ).fetchone()
-                    if row is not None:
-                        total = int(row[0] or 0)
-                        non_empty = int(row[1] or 0)
-                    by_kind = Counter(
-                        {
-                            (knd or "unlabeled"): int(count or 0)
-                            for knd, count in conn.execute(
-                                "SELECT kind, COUNT(*) FROM known_cache GROUP BY kind"
-                            ).fetchall()
-                        }
-                    )
-                except sqlite3.Error:
-                    pass
+                    groups = conn.execute(
+                        "SELECT kind, source_type = 'legacy' AS is_legacy, COUNT(*), "
+                        "COUNT(CASE WHEN value NOT IN ('[]', '{}', 'false', 'null') THEN 1 END) "
+                        "FROM known_cache GROUP BY kind, is_legacy"
+                    ).fetchall()
+            if groups is None:
+                groups = (
+                    (kind, source.source_type == "legacy", 1, self._mem[key] not in ([], {}, False, None))
+                    for key, (kind, _, source) in self._meta.items()
+                )
+            by_kind = Counter()
+            total = non_empty = legacy = current_non_empty = 0
+            for kind, is_legacy, count, results in groups:
+                by_kind[kind or "unlabeled"] += count
+                total += count
+                non_empty += results
+                if is_legacy:
+                    legacy += count
+                else:
+                    current_non_empty += results
             lookups = hits + misses
             return {
                 "size": total,
                 "capacity": self.capacity,
                 "non_empty": non_empty,
+                "legacy": legacy,
+                "current_non_empty": current_non_empty,
                 "hits": hits,
                 "misses": misses,
                 "hit_rate": round(hits / lookups, 4) if lookups else None,
