@@ -61,6 +61,8 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('rel="icon"', ui.text)
             self.assertIn("favicon.svg", ui.text)
             self.assertIn("Auto-refresh", ui.text)
+            self.assertIn("Ignored Instructions", ui.text)
+            self.assertNotIn("Broken Instructions", ui.text)
             self.assertIn('id="refresh-interval"', ui.text)
             self.assertIn('<option value="live">Live</option>', ui.text)
             self.assertIn('<option value="30">Every 30s</option>', ui.text)
@@ -107,6 +109,7 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
 
             detail = await client.get(f"/api/traces/{tid}")
             self.assertEqual(detail.status_code, 200)
+            self.assertEqual(detail.json()["broken_lines"], ["Use read instead of cat."])
             self.assertEqual(detail.json()["second_calls"], [["read", '{"path":"a.py"}']])
 
             missing = await client.get("/api/traces/999999")

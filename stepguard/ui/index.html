@@ -358,7 +358,7 @@
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
       <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
-      <div class="skill-hint">StepGuard records the skill when it recognizes a loaded guide or reference. For older entries, use <strong>Assign skill</strong> to add a manual label.</div>
+      <div class="skill-hint">The skill list includes cached entries and retained traces. For older entries, use <strong>Assign skill</strong> to add a manual label.</div>
       <div id="cache-table-wrap"></div>
     </div>
   </section>
@@ -838,17 +838,41 @@ let cacheRequest = 0;
 async function loadCache() {
   const request = ++cacheRequest;
   const filters = cacheFilters();
-  document.getElementById("btn-skill-clear").disabled = !filters.skill;
+  const clearSkill = document.getElementById("btn-skill-clear");
+  if (clearSkill.dataset.skill !== filters.skill) clearSkill.disabled = true;
   const res = await fetch(api(`/api/cache?${new URLSearchParams(filters)}&limit=150`));
   const data = await res.json();
   if (request !== cacheRequest) return;
   const skills = data.skills || [];
+  const traceOnly = new Map(Object.entries(data.trace_only || {}));
+  const trace = traceOnly.get(filters.skill);
+  clearSkill.dataset.skill = filters.skill;
+  clearSkill.disabled = !filters.skill || !!trace || !skills.includes(filters.skill);
   if (filters.skill && !skills.includes(filters.skill)) skills.push(filters.skill);
-  updateSelect("cache-skill", skills, "All skills");
+  const select = document.getElementById("cache-skill");
+  const history = document.createElement("optgroup");
+  history.label = "Traces only";
+  select.replaceChildren(new Option("All skills", ""));
+  for (const skill of skills) {
+    (traceOnly.has(skill) ? history : select).append(new Option(skill, skill));
+  }
+  if (history.childElementCount) select.append(history);
+  select.value = filters.skill;
   const st = data.stats;
   document.getElementById("cache-summary").textContent =
     `${data.entries.length} shown · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} total entries · ${fmtNum(st.non_empty)} non-empty · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
+  if (trace && !data.entries.length) {
+    const explanation = trace.source_type === "catalog"
+      ? "StepGuard asked the model to load this skill. That check uses the catalog description and does not cache the guide."
+      : trace.source_type === "manual"
+      ? "A manual label links this skill to a trace. It does not create a cache entry."
+      : "StepGuard keeps the source on a trace even if the cache no longer contains the guide.";
+    wrap.innerHTML = `<div class="empty"><strong>${esc(filters.skill)}</strong> appears in traces but has no cached entries.
+      <p>${explanation}</p><button class="btn">Inspect trace #${esc(trace.id)}</button></div>`;
+    wrap.querySelector("button").addEventListener("click", () => openTrace(trace.id));
+    return;
+  }
   if (!data.entries.length) {
     wrap.innerHTML = `<div class="empty">No cached entries match.${filters.non_empty ?
       " Clear <strong>Non-empty rules only</strong> to include lines where the classifier found no rule." : ""}</div>`;
@@ -953,7 +977,7 @@ async function openTrace(id) {
     <div style="font-size:12px;color:var(--subtext);margin-bottom:8px">Session: <span class="mono">${esc(t.session_label)}</span></div>
     ${t.calls && t.calls.length ? `<h4>Proposed Calls</h4><div class="codebox">${esc(JSON.stringify(t.calls, null, 2))}</div>` : ""}
     ${t.answer_preview ? `<h4>Held Answer</h4><div class="codebox">${esc(t.answer_preview)}</div>` : ""}
-    ${t.broken_lines?.length ? `<h4>Broken Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
+    ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
       <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
       <tbody>${t.classifier_sources.map(u => `<tr><td>${renderSource(u)}</td><td class="num">${fmtNum(u.calls)}</td>
@@ -1061,6 +1085,7 @@ function connectSSE() {
         scheduleRefresh("cache", 350);
         scheduleRefresh("overview", 700);
       } else if (msg.type === "attribution") {
+        scheduleRefresh("cache");
         scheduleRefresh("overview");
         scheduleRefresh("sessions");
         scheduleRefresh("live");

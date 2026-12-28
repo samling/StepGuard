@@ -1,6 +1,6 @@
 # StepGuard
 
-StepGuard checks a model’s proposed tool calls **before your agent can execute them**. If a call breaks an instruction, StepGuard shows the model the rule and asks it to try again.
+StepGuard checks a model’s proposed tool calls **before your agent can execute them**. If the model ignores an instruction, StepGuard shows it the rule and asks it to try again.
 
 StepGuard runs between your agent and an OpenAI-compatible model server. It supports Chat Completions and Responses, with or without streaming.
 
@@ -169,7 +169,7 @@ The console defaults to **Live**. It updates on new events and checks for change
 1. Open the [admin console](http://127.0.0.1:4011/).
 2. In **Overview → Top Refusals**, choose **By rule and source** or **By skill**.
 3. Select a row to see the matching traces.
-4. Select **Inspect** to compare the original proposal, the rule, the reason, and the replacement.
+4. Select **Inspect**. **Ignored Instructions** lists the rules the model missed in its original proposal. Compare that proposal with the replacement to see what changed.
 
 | Status | Meaning |
 | --- | --- |
@@ -199,6 +199,8 @@ The `docs` and `review` skills below contain the same instruction. StepGuard sto
 ![Cache Inspector with separate docs and review entries for the same instruction, with three and seven hits respectively.](docs/images/cache.png)
 
 In **Cache Inspector**, select a skill to see its guide and reference files. Clear **Non-empty rules only** to include lines where the classifier found no rule. Hover over a version to see its full identifier. A dash under **Last used** means the cache entry has no hits.
+
+**Traces only** lists skills that appear in retained traces but have no cached entries. For example, StepGuard can request a skill from the catalog before the model loads the guide. Select the skill to inspect its latest trace.
 
 **Invalidate** removes one entry. **Invalidate skill** removes all versions and references for the selected skill, including entries that other filters hide. The proxy reloads the cache on the next request. Existing traces retain their source information.
 
@@ -308,7 +310,9 @@ Keep the route names that your clients use. Reuse the original configuration and
 5. Start both services with `docker compose up -d --build --wait`.
 6. Check `/r/{route}/v1/models` on port `4010`. Send a test request through your usual client or gateway.
 
-StepGuard updates the database schema at startup. It labels older entries without source information **Legacy**. New checks skip these entries, so the first requests after an upgrade may need extra classifier calls.
+StepGuard updates the database schema at startup. It labels older entries without source information **Legacy**.
+
+**You don’t need to clear or rebuild the cache.** StepGuard skips legacy entries and caches new results as it checks incoming requests. It does not replay old traces. When the cache reaches capacity, new entries replace the least recently used ones.
 
 To restart only the console, run `docker compose restart stepguard-admin`.
 

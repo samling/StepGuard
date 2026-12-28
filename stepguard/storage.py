@@ -857,6 +857,27 @@ class Storage:
         rec["overruled"] = bool(rec.get("overruled"))
         return rec
 
+    def latest_skill_traces(self):
+        """Include catalog, manually labeled and classifier sources even after cache eviction."""
+        with self._lock:
+            rows = self._conn.execute("""
+                WITH sources AS (
+                    SELECT t.id, s.value AS source
+                    FROM traces t, json_each(t.rule_sources_json) line, json_each(line.value) s
+                    WHERE t.rule_sources_json != '{}'
+                    UNION ALL
+                    SELECT t.id, s.value AS source
+                    FROM traces t, json_each(t.classifier_sources_json) s
+                    WHERE t.classifier_sources_json != '[]'
+                )
+                SELECT json_extract(source, '$.skill') AS skill, max(id),
+                       json_extract(source, '$.source_type')
+                FROM sources WHERE json_extract(source, '$.skill') != ''
+                GROUP BY skill
+            """)
+            # SQLite takes the other columns from a row with the maximum id.
+            return {name: {"id": tid, "source_type": kind} for name, tid, kind in rows}
+
     def label_legacy_rule(self, trace_id, line, skill):
         """A label belongs to one occurrence, never to every rule with the same wording."""
         with self._lock, self._conn as conn:

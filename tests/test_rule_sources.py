@@ -244,6 +244,37 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.known.search(skill="beta")[0]["hits"], 2)
 
+    async def test_cache_dropdown_includes_trace_only_skills_across_services(self):
+        admin = Storage(self.path)
+        self.addCleanup(admin.close)
+        app = create_admin_app(AppConfig(), admin)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://admin") as client:
+            self.assertEqual((await client.get("/api/cache")).json()["skills"], [])
+            catalog = {"source_type": "catalog", "skill": "canvas-design"}
+            for _ in range(2):
+                tid = self.proxy.record_trace({"broken_lines": [LINE], "rule_sources": {LINE: [catalog]}})
+            result = (await client.get("/api/cache?skill=canvas-design&non_empty=1")).json()
+            self.assertEqual(result["skills"], ["canvas-design"])
+            self.assertEqual(result["trace_only"], {"canvas-design": {"id": tid, "source_type": "catalog"}})
+            self.assertEqual(result["entries"], [])
+            self.assertEqual((await client.get(f"/api/traces/{tid}")).json()["broken_lines"], [LINE])
+
+            await self.checker().read(sc.WANTED)
+            sid = self.proxy.record_trace({"classifier_sources": [
+                {"source_type": "reference", "skill": "alpha", "calls": 1, "prompt_tokens": 2,
+                 "completion_tokens": 1, "cached_tokens": 0}]})
+            legacy = self.proxy.record_trace({"broken_lines": [LINE]})
+            self.assertTrue(self.proxy.label_legacy_rule(legacy, LINE, "docs"))
+            data = (await client.get("/api/cache?q=missing&limit=1")).json()
+            self.assertEqual(data["skills"], ["alpha", "beta", "canvas-design", "docs"])
+            self.assertEqual(set(data["trace_only"]), {"canvas-design", "docs"})
+            self.assertEqual(data["trace_only"]["docs"]["source_type"], "manual")
+            self.assertTrue(self.proxy.label_legacy_rule(legacy, LINE, ""))
+            await client.delete("/api/cache/skill?skill=alpha")
+            data = (await client.get("/api/cache")).json()
+            self.assertEqual(data["skills"], ["alpha", "beta", "canvas-design"])
+            self.assertEqual(data["trace_only"]["alpha"], {"id": sid, "source_type": "reference"})
+
     async def test_trace_sources_survive_cache_changes(self):
         for name in ("alpha", "beta"):
             source = {"source_type": "skill", "skill": name, "version": "v"}

@@ -190,10 +190,13 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
         }
 
     async def get_cache(request: Request):
+        cached = set(storage.known.skills())
+        traces = storage.latest_skill_traces()
         return JSONResponse(
             {
                 "stats": storage.known.stats(),
-                "skills": storage.known.skills(),
+                "skills": sorted(cached.union(traces)),
+                "trace_only": {name: trace for name, trace in traces.items() if name not in cached},
                 "entries": storage.known.search(
                     **cache_filters(request),
                     limit=_int_param(request, "limit", 100),
