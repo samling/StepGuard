@@ -10,9 +10,11 @@ StepGuard runs between your agent and an OpenAI-compatible model server. It supp
 
 A model can complete the right task in the wrong way. Your project’s `AGENTS.md` file may say, “Use `read` to inspect files.” The model may still choose `cat` in a shell. Both tools can return the same text, but your agent may require permission for one and allow the other automatically.
 
-Models vary in how reliably they follow project instructions. A model may favor a familiar command from its training. It may also miss a hint to load a **skill**, a set of instructions for a specific task.
+We saw what looked like **momentum** in one DeepSeek session. The model kept proposing shell commands for searches. When StepGuard flagged a batch of four shell searches, DeepSeek switched all four to the dedicated `grep` tool on retry. It then used that tool in each of the next three steps without another reminder.
 
-Consider a skill that says, “Read the release checklist before you recommend a version.” The model may load the skill, inspect several files, and then recommend a version without reading the checklist. A reminder at the start of the task can be easy to miss by the time the rule applies.
+One possible explanation is that earlier calls serve as examples. If your agent sends back a history full of `bash` calls, the model may reach for `bash` again. When a retry succeeds, the agent records the corrected call, giving the model a different example to follow.
+
+Timing also matters for **skills**, sets of instructions for specific tasks. Consider a skill that says, “Read the release checklist before you recommend a version.” The model may load the skill, inspect several files, and then recommend a version without reading the checklist. A reminder at the start of the task can be easy to miss by the time the rule applies.
 
 StepGuard checks the proposed action when the rule matters: just before the agent receives the call or answer. It uses the instructions and tool history in the request. Your agent must include the relevant instructions, such as the contents of `AGENTS.md`. You can keep the model you already use without retraining it.
 
@@ -28,7 +30,7 @@ Suppose you ask, **“Inspect `README.md`.”** Your agent offers both `bash` an
 | StepGuard identifies the rule and tells the model why the call conflicts with it. | The same request stays open. |
 | The model proposes `read({"path":"README.md"})` on its retry. | The agent receives only the `read` call and can execute it. |
 
-The console records the check as a **trace**. In this example, **REFUSED (1)** means the first proposal broke one rule. The replacement appears below the reason.
+The console records the check as a **trace**. In this example, **REFUSED (1)** means the model ignored one instruction in its first proposal. The replacement appears below the reason.
 
 ![Sample trace showing the refused bash call, the rule from the review skill, and the replacement read call.](docs/images/retry.png)
 
