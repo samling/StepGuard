@@ -126,6 +126,76 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 4)
         self.assertEqual(len(self.proxy.known.search(kind="wanted", source_type="user")), 1)
 
+    async def test_check_reads_all_prompts_and_guides_in_one_cache_lookup(self):
+        checker = self.checker()
+        calls = []
+        lookup = self.proxy.known.lookup_keys
+
+        def measured(keys):
+            calls.append(set(keys))
+            return lookup(keys)
+
+        with patch.object(self.proxy.known, "lookup_keys", side_effect=measured):
+            checker.read_ahead()
+            ahead = checker.ahead
+            assert ahead is not None
+            await ahead
+        self.assertEqual(len(calls), 1)
+        line_keys = {checker._line_key(prompt, source, line)
+                     for prompt in sc.SINGLE
+                     for source, line in zip(checker.sources, checker.rules, strict=True)}
+        guide_keys = {checker._files_key(source) for source, _ in checker.arrived}
+        self.assertEqual(calls[0], line_keys | guide_keys)
+
+    async def test_audit_prompt_uses_warm_cached_candidates_and_maps_ids(self):
+        data = {
+            "messages": [{"role": "system", "content": "Alpha is a design helper.\nUse read instead of bash."}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+            ],
+        }
+        seen = []
+
+        async def classify(prompt, body):
+            seen.append((prompt, body))
+            if prompt == sc.WANTED:
+                for line in body.splitlines():
+                    number, _, text = line.partition(". ")
+                    if number.isdigit() and text == "Use read instead of bash.":
+                        return json.dumps({"wanted": [{"id": int(number), "quote": "Use read", "tools": ["read"]}]})
+                return json.dumps({"wanted": []})
+            if prompt == sc.INTERVALS:
+                return json.dumps({"counted": []})
+            if prompt == sc.AUDIT:
+                if "1. Alpha is a design helper." in body:
+                    return json.dumps({"verdicts": [{"id": 2, "ok": False, "why": "used bash"}]})
+                return json.dumps({"how": [1], "verdicts": [{"id": 1, "ok": False, "why": "used bash"}]})
+            return "{}"
+
+        warm = sc.StepCheck(data, False, self.policy, classify)
+        warm.context()
+        self.assertEqual(warm.rules, ["Alpha is a design helper.", "Use read instead of bash."])
+        for prompt in sc.SINGLE:
+            await warm.read(prompt)
+
+        checker = sc.StepCheck(data, False, self.policy, classify)
+        checker.context()
+        step = sc.Step(calls={0: {"name": "bash", "arguments": "{}", "id": "call"}})
+        self.assertEqual(await checker.broken(step), ["Use read instead of bash."])
+        audit_body = next(body for prompt, body in seen if prompt == sc.AUDIT)
+        self.assertIn("1. Use read instead of bash.", audit_body)
+        self.assertNotIn("Alpha is a design helper.", audit_body)
+
+        self.proxy.known.clear()
+        seen.clear()
+        cold = sc.StepCheck(data, False, self.policy, classify)
+        cold.context()
+        self.assertEqual(await cold.broken(step), ["Use read instead of bash."])
+        audit_body = next(body for prompt, body in seen if prompt == sc.AUDIT)
+        self.assertIn("1. Alpha is a design helper.", audit_body)
+        self.assertIn("2. Use read instead of bash.", audit_body)
+
     async def test_disabled_source_cache_is_not_read_or_written(self):
         enabled = frozenset({"system", "developer", "skill", "reference"})
         calls = []
@@ -227,6 +297,82 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         await checker.read(sc.WANTED)
         self.assertEqual(self.proxy.known.skills(), ["alpha", "beta"])
         self.assertFalse(self.proxy.known.search(source_type="user", query=LINE))
+
+    async def test_hermes_inline_skill_splits_skill_and_user_instruction(self):
+        body = (
+            '[IMPORTANT: The user has invoked the "alpha" skill, indicating they want you to follow its instructions. '
+            'The full skill content is loaded below.]\n\n'
+            '# Alpha\n\nUse read instead of bash.\n\n'
+            '[Skill directory: /skills/alpha]\n'
+            'Resolve any relative paths in this skill (e.g. `scripts/foo.js`) against that directory, '
+            'then run them with the terminal tool using the absolute path.\n\n'
+            'The user has provided the following instruction alongside the skill invocation: Inspect app.py\n\n'
+            '[Runtime note: in a subagent]'
+        )
+        checker = sc.StepCheck({
+            "messages": [{"role": "user", "content": body}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+            ],
+        }, False, self.policy, self.classify)
+        checker.context()
+        self.assertEqual(checker.task, "Inspect app.py")
+        self.assertTrue(checker.fresh)
+        rules = "\n".join(checker.rules)
+        self.assertNotIn("[IMPORTANT:", rules)
+        self.assertNotIn("Skill directory", rules)
+        self.assertNotIn("Runtime note", rules)
+        skill_lines = [s for s, line in zip(checker.sources, checker.rules, strict=True)
+                       if line == "Use read instead of bash."]
+        self.assertEqual([(s.source_type, s.skill, s.role) for s in skill_lines], [("skill", "alpha", "user")])
+        user_lines = [line for s, line in zip(checker.sources, checker.rules, strict=True)
+                      if s.source_type == "user"]
+        self.assertEqual(user_lines, ["Inspect app.py"])
+        self.assertEqual([s.skill for s, _ in checker.guides], ["alpha"])
+
+    async def test_hermes_inline_skill_bundle_separates_skills_and_instruction(self):
+        body = (
+            '[IMPORTANT: The user has invoked the "backend-dev" skill bundle, loading 2 skills together. '
+            'Treat every skill below as active guidance for this turn.]\n\n'
+            'Bundle: backend-dev\nSkills loaded: test-driven-development, code-review\n\n'
+            'User instruction: Fix the failing retrieval test\n\n'
+            '[Loaded as part of the "backend-dev" skill bundle.]\n\n'
+            '# Test Driven\n\nUse read instead of bash.\n\n'
+            '[Loaded as part of the "backend-dev" skill bundle.]\n\n'
+            '# Code Review\n\nAsk before deletion.'
+        )
+        checker = sc.StepCheck({
+            "messages": [{"role": "user", "content": body}],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+            ],
+        }, False, self.policy, self.classify)
+        checker.context()
+        self.assertEqual(checker.task, "Fix the failing retrieval test")
+        skills = [(s.skill, line) for s, line in zip(checker.sources, checker.rules, strict=True)
+                  if s.source_type == "skill"]
+        self.assertIn(("test-driven-development", "Use read instead of bash."), skills)
+        self.assertIn(("code-review", "Ask before deletion."), skills)
+        self.assertNotIn("[Loaded as part of", "\n".join(checker.rules))
+        self.assertEqual([line for s, line in zip(checker.sources, checker.rules, strict=True)
+                          if s.source_type == "user"], ["Fix the failing retrieval test"])
+
+    async def test_hermes_bare_skill_message_has_no_user_instruction(self):
+        body = (
+            '[IMPORTANT: The user has invoked the "alpha" skill, indicating they want you to follow its instructions. '
+            'The full skill content is loaded below.]\n\n'
+            '# Alpha\n\nUse read instead of bash.'
+        )
+        checker = sc.StepCheck({"messages": [{"role": "user", "content": body}], "tools": []},
+                                False, self.policy, self.classify)
+        checker.context()
+        self.assertEqual(checker.task, "")
+        self.assertFalse(checker.fresh)
+        self.assertEqual([(s.source_type, s.skill, line)
+                          for s, line in zip(checker.sources, checker.rules, strict=True)],
+                         [("skill", "alpha", "Use read instead of bash.")])
 
     async def test_manual_label_is_reversible_and_specific_to_one_legacy_record(self):
         st = self.proxy

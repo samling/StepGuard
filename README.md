@@ -232,7 +232,7 @@ Single-line rule questions (`intervals`, `wanted`, `orders`, and `time`) use the
 
 Set `cache_line_sources` under `defaults`, a route, or a model override to control line caching for each source. The value can be a map of booleans for `system`, `developer`, `user`, `skill`, and `reference`, a list of enabled source names, or a boolean for all sources. The default enables all five. A disabled source is still classified and enforced on each request, but StepGuard does not read or write its cache rows.
 
-StepGuard removes serialized conversation summaries, `[Assistant tool call]:` and `[Tool result]:` lines, leading YAML frontmatter, and the inline skill invocation wrapper from rule extraction.
+StepGuard removes serialized conversation summaries, `[Assistant tool call]:` and `[Tool result]:` lines, leading YAML frontmatter, and the inline skill invocation wrapper from rule extraction. Hermes inline-skill messages are split into skill guides and the trailing user instruction; bundle messages keep each skill's name.
 
 Supply a session ID to keep task state, overrides, and returned-file tracking separate between otherwise identical conversations. A guide that a user includes directly retains the user’s authority.
 
