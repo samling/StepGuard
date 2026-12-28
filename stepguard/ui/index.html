@@ -596,7 +596,7 @@ function renderKPIs(s) {
   const hiddenPct = totalTok ? ((s.tokens.hidden_retry / totalTok) * 100).toFixed(1) + "%" : "0%";
   const cards = [
     { label: "Checked Steps", val: fmtNum(s.checked_steps), sub: `${fmtNum(s.total_requests)} total · ${fmtNum(s.errors)} errors`, color: "var(--blue)" },
-    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} answer holds`, color: s.refusal_rate > 0.3 ? "var(--peach)" : "var(--text)" },
+    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} answer holds`, color: "var(--red)" },
     { label: "Model Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} overruled of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
     { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p90 ${fmtMs(s.check_ms.p90)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
     { label: "Current cache entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit rate ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} non-empty`, color: "var(--green)" },
