@@ -164,6 +164,57 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checker.sources[0].skill, "alpha")
         self.assertEqual(checker.sources[1].source_type, "user")
 
+    async def test_skill_content_wrappers_and_trailing_request(self):
+        body = (f'<skill_content name="alpha">\n{LINE}\n'
+                'Base directory for this skill: file:///skills/alpha\n</skill_content>\n'
+                f'<skill_content name="beta">{LINE}</skill_content>\nInspect the file.')
+        checker = sc.StepCheck({"input": body, "tools": []}, True, self.policy, self.classify)
+        checker.context()
+        self.assertEqual([s.skill for s, line in zip(checker.sources, checker.rules) if line == LINE],
+                         ["alpha", "beta"])
+        self.assertEqual(checker.guides[0][0].source_path, "/skills/alpha/SKILL.md")
+        self.assertTrue(all(s.role == "user" for s in checker.sources))
+        self.assertEqual(checker.sources[-1].source_type, "user")
+        await checker.read(sc.WANTED)
+        self.assertEqual(self.proxy.known.skills(), ["alpha", "beta"])
+        self.assertFalse(self.proxy.known.search(source_type="user", query=LINE))
+
+    async def test_manual_label_is_reversible_and_specific_to_one_legacy_record(self):
+        st = self.proxy
+        st.known.set_with_meta("old", [], "wanted", LINE)
+        st.known.set_with_meta("other", [], "orders", LINE)
+        await self.checker().read(sc.WANTED)
+        automatic = st.known.search(skill="alpha")[0]
+        tid = st.record_trace({"broken_lines": [LINE, GUIDE]})
+        st.record_trace({"broken_lines": [LINE]})
+        tracked = st.record_trace({"broken_lines": [LINE], "rule_sources": {LINE: [
+            {"source_type": "skill", "skill": "alpha"}]}})
+        app = create_admin_app(AppConfig(), st)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://admin") as client:
+            trace_url = f"/api/traces/{tid}/skill"
+            cache_url = "/api/cache/old/skill"
+            label = {"skill": "docs", "line": LINE}
+            for url in [trace_url, cache_url]:
+                self.assertEqual((await client.put(url, json={"skill": "<bad>", "line": LINE})).status_code, 400)
+                self.assertEqual((await client.put(url, json=label)).status_code, 200)
+            self.assertEqual((await client.put(trace_url, json={"skill": "docs", "line": "wrong"})).status_code, 409)
+            for url in [f"/api/traces/{tracked}/skill", f"/api/cache/{automatic['key']}/skill"]:
+                self.assertEqual((await client.put(url, json=label)).status_code, 409)
+            self.assertEqual([r["key"] for r in st.known.search(skill="docs")], ["old"])
+            self.assertEqual(st.known.search(skill="docs")[0]["source_type"], "legacy")
+            self.assertEqual(st.count_traces(source_id="legacy", rule_query=GUIDE), 1)
+            self.assertEqual(st.count_traces(source_id="legacy", rule_query=LINE), 1)
+            self.assertEqual(st.count_traces(skill="docs", rule_query=GUIDE), 0)
+            self.assertEqual(st.top_rules(skill="docs", by_skill=True)[0]["fires"], 1)
+            exported = (await client.get("/api/export/traces.json?skill=docs")).json()["traces"]
+            self.assertEqual(len(exported), 1)
+            self.assertEqual(exported[0]["rule_sources"][LINE][0]["source_type"], "manual")
+            for url in [trace_url, cache_url]:
+                self.assertEqual((await client.put(url, json={**label, "skill": ""})).status_code, 200)
+            self.assertEqual(st.count_traces(source_id="legacy", rule_query=LINE), 2)
+            self.assertFalse(st.known.search(skill="docs"))
+            self.assertFalse(st.top_rules(skill="docs"))
+
     async def test_admin_filter_usage_export_and_skill_invalidation(self):
         admin = Storage(self.path)
         self.addCleanup(admin.close)

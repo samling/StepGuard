@@ -13,6 +13,7 @@ from starlette.routing import Route
 
 from .config import AppConfig
 from .storage import Storage
+from .workflow_policy import NAME
 
 UI_DIR = Path(__file__).parent / "ui"
 UI_FILE = UI_DIR / "index.html"
@@ -314,6 +315,27 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
             headers=headers,
         )
 
+    async def label_skill(request: Request):
+        try:
+            payload = await request.json()
+        except ValueError:
+            payload = None
+        skill = payload.get("skill") if isinstance(payload, dict) else None
+        if not isinstance(skill, str) or (skill and not NAME.fullmatch(skill)):
+            return JSONResponse({"error": "Enter a valid skill name or an empty string to remove the label."},
+                                status_code=400)
+        if "trace_id" in request.path_params:
+            line = payload.get("line")
+            if not isinstance(line, str) or not line:
+                return JSONResponse({"error": "An instruction is required."}, status_code=400)
+            ok = storage.label_legacy_rule(request.path_params["trace_id"], line, skill)
+        else:
+            ok = storage.known.label_legacy(request.path_params["key"], skill)
+        if not ok:
+            return JSONResponse({"error": "This instruction is missing or already has a recorded source."},
+                                status_code=409)
+        return JSONResponse({"skill": skill})
+
     async def delete_cache_key(request: Request):
         key = request.path_params["key"]
         existed = storage.known.pop(key, None) is not None
@@ -409,7 +431,9 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
             Route("/api/sessions", get_sessions, methods=["GET"]),
             Route("/api/traces", get_traces, methods=["GET"]),
             Route("/api/traces/{trace_id:int}", get_trace_detail, methods=["GET"]),
+            Route("/api/traces/{trace_id:int}/skill", label_skill, methods=["PUT"]),
             Route("/api/cache", get_cache, methods=["GET"]),
+            Route("/api/cache/{key:str}/skill", label_skill, methods=["PUT"]),
             Route("/api/cache/skill", invalidate_skill, methods=["DELETE"]),
             Route("/api/cache/{key:str}", delete_cache_key, methods=["DELETE"]),
             Route("/api/cache", clear_cache, methods=["DELETE"]),

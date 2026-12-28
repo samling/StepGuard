@@ -148,6 +148,15 @@
   .source .path { flex-basis: 100%; max-width: 300px; overflow-wrap: anywhere; color: var(--subtext); }
   .source .version { color: var(--teal); font-size: 11px; }
   .source .badge { text-transform: capitalize; }
+  .source .skill-name { color: var(--mauve); overflow-wrap: anywhere; }
+  .btn.assign { margin: 4px 0; padding: 3px 8px; font-size: 12px; color: var(--blue); white-space: nowrap; }
+  #skill-dialog { width: min(430px, 92vw); padding: 20px; background: var(--surface0); color: var(--text); border: 1px solid var(--border); border-radius: 12px; }
+  #skill-dialog::backdrop { background: rgba(0,0,0,.6); }
+  #skill-dialog h3 { margin: 0 0 10px; }
+  #skill-dialog input { width: 100%; margin: 6px 0; }
+  #skill-dialog .toolbar { margin: 14px 0 0; justify-content: flex-end; }
+  #skill-preview { max-height: 125px; overflow: auto; }
+  .skill-hint { color: var(--subtext); font-size: 12px; margin: 4px 0 12px; }
   #cache-skill { max-width: 230px; }
   .btn:disabled { opacity: .5; cursor: default; }
   .export-group { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
@@ -267,10 +276,10 @@
           <thead>
             <tr>
               <th>Time</th><th>Status</th><th>Client</th><th>Model</th><th>Session</th>
-              <th class="num">Step</th><th>Calls / Answer</th><th class="num">Check</th><th class="num">Hidden tok</th>
+              <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Hidden tok</th>
             </tr>
           </thead>
-          <tbody id="live-tbody"><tr><td colspan="9" class="empty">Waiting for live checks…</td></tr></tbody>
+          <tbody id="live-tbody"><tr><td colspan="10" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
       <div class="pager" id="live-pager"></div>
@@ -349,10 +358,28 @@
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
       <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
+      <div class="skill-hint">StepGuard records the skill when it recognizes a loaded guide or reference. For older entries, use <strong>Assign skill</strong> to add a manual label.</div>
       <div id="cache-table-wrap"></div>
     </div>
   </section>
 </main>
+
+<dialog id="skill-dialog" aria-labelledby="skill-title">
+  <form id="skill-form">
+    <h3 id="skill-title">Assign skill</h3>
+    <div id="skill-preview" class="codebox"></div>
+    <p class="skill-hint" id="skill-scope"></p>
+    <label for="skill-label">Skill name</label>
+    <input type="text" id="skill-label" list="known-skills" required maxlength="128" autocomplete="off" placeholder="Example: code-review" />
+    <datalist id="known-skills"></datalist>
+    <div role="alert" id="skill-error" style="color:var(--red)"></div>
+    <div class="toolbar">
+      <button class="btn danger" type="button" id="skill-remove" style="margin-right:auto">Remove label</button>
+      <button class="btn" type="button" id="skill-cancel">Cancel</button>
+      <button class="btn active" id="skill-save" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- TRACE DETAIL DRAWER -->
 <div class="drawer-backdrop" id="drawer-bg">
@@ -557,12 +584,17 @@ function renderLatencyChart(series) {
 function renderSource(s) {
   const kind = s.source_type || "legacy";
   const role = s.role && s.role !== kind ? ` · ${esc(s.role)}` : "";
+  const label = kind === "legacy" ? (s.skill ? "Manual · Legacy" : "Legacy · Unknown source") : kind;
   return `<div class="source">
-    <span class="badge ${s.skill ? "b-ans" : "b-dim"}" title="${kind === "legacy" ? "Recorded before source tracking" : esc(kind)}">${esc(kind)}${role}</span>
-    ${s.skill ? `<strong>${esc(s.skill)}</strong>` : ""}
+    <span class="badge ${s.skill ? "b-ans" : "b-dim"}" title="${kind === "legacy" ? "Recorded before source tracking" : esc(kind)}">${esc(label)}${role}</span>
+    ${s.skill ? `<strong class="skill-name">Skill: ${esc(s.skill)}</strong>` : ""}
     ${s.version ? `<span class="version mono" title="Version: ${esc(s.version)}">${esc(s.version.slice(0, 8))}</span>` : ""}
     ${s.source_path ? `<span class="mono path">${esc(s.source_path)}</span>` : ""}
   </div>`;
+}
+
+function assignButton(target, line, skill = "") {
+  return `<button type="button" class="btn assign" data-target="${esc(target)}" data-line="${esc(line)}" data-skill="${esc(skill)}">${skill ? "Edit skill" : "Assign skill"}</button>`;
 }
 
 function renderRuleHit(t, line) {
@@ -571,6 +603,7 @@ function renderRuleHit(t, line) {
   return `<div class="rule-hit"><div class="mono">${esc(line)}</div>${hits.map(s => {
     const reason = s.reason ?? t.reasons?.[line];
     return `${renderSource(s)}${s.overruled ? '<span class="badge b-over">Overruled</span>' : ""}
+      ${!s.source_type || s.source_type === "manual" ? assignButton(`traces/${t.id}`, line, s.skill) : ""}
       ${reason ? `<div class="why">Reason: ${esc(reason)}</div>` : ""}`;
   }).join("")}</div>`;
 }
@@ -578,7 +611,7 @@ function renderRuleHit(t, line) {
 function renderTopRules(rules, bySkill) {
   const wrap = document.getElementById("rules-wrap");
   if (!rules.length) {
-    wrap.innerHTML = `<div class="empty">${bySkill ? "No skill-attributed refusals" : "No refusals"} in this window.</div>`;
+    wrap.innerHTML = `<div class="empty">${bySkill ? "No refusals have a skill in this window. To label an older refusal, open Sessions &amp; Traces and select Assign skill." : "No refusals in this window."}</div>`;
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
@@ -586,7 +619,7 @@ function renderTopRules(rules, bySkill) {
     <tbody>${rules.map((r) => `
       <tr class="clickable" data-rule="${esc(r.rule)}" data-skill="${esc(r.skill)}">
         ${bySkill ? `<td><strong>${esc(r.skill)}</strong></td>` : `
-          <td>${renderSource(r)}</td>
+          <td>${renderSource(r)}${r.source_type === "legacy" ? '<span class="skill-hint">Open traces to assign a skill →</span>' : ""}</td>
           <td class="mono" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>`}
         <td class="num"><strong>${r.fires}</strong></td>
         <td class="num" style="color:var(--green)">${r.obeyed}</td>
@@ -594,7 +627,7 @@ function renderTopRules(rules, bySkill) {
         <td class="num">${fmtPct(r.overrule_rate)}</td>
         <td class="num">${fmtMs(r.avg_check_ms)}</td>
         <td class="num">${fmtNum(r.hidden_tokens)}</td>
-        <td class="num">${r.source_type === "legacy" ? "—" : `${fmtNum(r.source_classifier_calls)} calls · ${fmtNum(r.source_classifier_tokens)} tok`}</td>
+        <td class="num">${["legacy", "manual"].includes(r.source_type) ? "—" : `${fmtNum(r.source_classifier_calls)} calls · ${fmtNum(r.source_classifier_tokens)} tok`}</td>
       </tr>`).join("")}
     </tbody></table></div>`;
   wrap.querySelectorAll("tr[data-rule]").forEach((tr, i) => {
@@ -817,14 +850,15 @@ async function loadCache() {
     `${data.entries.length} shown · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} total entries · ${fmtNum(st.non_empty)} non-empty · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
   if (!data.entries.length) {
-    wrap.innerHTML = `<div class="empty">No cached entries match.</div>`;
+    wrap.innerHTML = `<div class="empty">No cached entries match.${filters.non_empty ?
+      " Clear <strong>Non-empty rules only</strong> to include lines where the classifier found no rule." : ""}</div>`;
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
     <thead><tr><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
     <tbody>${data.entries.map((e) => `
       <tr>
-        <td>${renderSource(e)}</td>
+        <td>${renderSource(e)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
         <td><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
         <td class="mono" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
         <td class="mono" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
@@ -839,6 +873,66 @@ async function loadCache() {
 async function invalidateKey(key) {
   await fetch(api(`/api/cache/${encodeURIComponent(key)}`), { method: "DELETE" });
   loadCache();
+}
+
+const skillDialog = document.getElementById("skill-dialog");
+const skillInput = document.getElementById("skill-label");
+const skillError = document.getElementById("skill-error");
+const removeLabel = document.getElementById("skill-remove");
+let labelTarget;
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button.assign");
+  if (!button) return;
+  labelTarget = {...button.dataset};
+  const trace = labelTarget.target.startsWith("traces/");
+  document.getElementById("skill-title").textContent = button.textContent;
+  document.getElementById("skill-preview").textContent = labelTarget.line;
+  document.getElementById("skill-scope").textContent = trace
+    ? "This label applies only to this instruction in this trace. It updates refusal reports. It does not change enforcement."
+    : "This label applies only to this legacy cache entry. It does not change traces or enforcement.";
+  skillInput.value = labelTarget.skill;
+  skillError.textContent = "";
+  removeLabel.hidden = !labelTarget.skill;
+  skillDialog.showModal();
+  skillInput.focus();
+  fetch(api("/api/cache?limit=1")).then(r => r.json()).then(data => {
+    document.getElementById("known-skills").replaceChildren(...data.skills.map(s => new Option(s, s)));
+  }).catch(() => {});
+});
+document.getElementById("skill-cancel").onclick = () => skillDialog.close();
+document.getElementById("skill-form").onsubmit = event => {
+  event.preventDefault();
+  const skill = skillInput.value.trim();
+  if (skill) saveLabel(skill);
+  else skillError.textContent = "Enter a skill name.";
+};
+removeLabel.onclick = () => saveLabel("");
+
+async function saveLabel(skill) {
+  const {target, line} = labelTarget;
+  const save = document.getElementById("skill-save");
+  save.disabled = removeLabel.disabled = true;
+  try {
+    const res = await fetch(api(`/api/${target}/skill`), {
+      method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({skill, line})
+    });
+    if (!res.ok) {
+      skillError.textContent = (await res.json()).error || "Could not save this label.";
+      return;
+    }
+    skillDialog.close();
+    if (target.startsWith("traces/")) {
+      const id = Number(target.split("/")[1]);
+      const live = state.liveEvents.find(t => t.id === id);
+      if (live) live.rule_sources = {...live.rule_sources, [line]: skill ? [{source_type: "manual", skill}] : []};
+      if (document.getElementById("drawer-bg").classList.contains("open")) openTrace(id);
+    }
+    refreshActive();
+  } catch {
+    skillError.textContent = "Could not confirm the change. Check your connection.";
+  } finally {
+    save.disabled = removeLabel.disabled = false;
+  }
 }
 
 async function openTrace(id) {
@@ -884,7 +978,7 @@ function renderLiveTable() {
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="9" class="empty">Waiting for live checks…</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" class="empty">Waiting for live checks…</td></tr>`;
     renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
@@ -897,6 +991,8 @@ function renderLiveTable() {
       <td class="trunc" title="${esc(r.session_label)}">${esc(r.session_label)}</td>
       <td class="num">${r.step_num}</td>
       <td>${callsPreview(r)}</td>
+      <td>${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
+        ? r.rule_sources[line].map(renderSource).join("") : renderSource({})).join("") || "—"}</td>
       <td class="num">${fmtMs(r.check_ms)}</td>
       <td class="num">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
@@ -964,6 +1060,10 @@ function connectSSE() {
       } else if (msg.type === "cache") {
         scheduleRefresh("cache", 350);
         scheduleRefresh("overview", 700);
+      } else if (msg.type === "attribution") {
+        scheduleRefresh("overview");
+        scheduleRefresh("sessions");
+        scheduleRefresh("live");
       }
     } catch {}
   };

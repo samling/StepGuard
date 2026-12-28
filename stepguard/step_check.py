@@ -411,6 +411,18 @@ def split_lines(sources):
     return [rule.text for rule in ia.candidates(sources, longest=1200, most=None).values()]
 
 
+def inline_guides(role, text):
+    """Split client-provided guides from the surrounding request without changing their role."""
+    while (block := INLINE.match(text)) and NAME.fullmatch(block["name"]):
+        name, body = block["name"], block["body"]
+        base = re.search(r"(?m)^Base directory for this skill: (?:file://)?(/[^\r\n<>]+)$", body)
+        path = base[1].strip().rstrip("/") + "/SKILL.md" if base else ""
+        yield RuleSource("skill", role, name, path, stable_digest(body)), body
+        text = text[block.end():].strip()
+    if text:
+        yield None, text
+
+
 def numbered(rules):
     return "INSTRUCTIONS\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(rules, 1))
 
@@ -572,9 +584,6 @@ class StepCheck:
         bindings = loaders(functions, skills, paths, {f["name"] for f in functions if intent_required(f)})
         prompt_version = stable_digest(*leading)
         sources = []
-        if isinstance(data.get("instructions"), str):
-            version = stable_digest(prompt_version, data["instructions"])
-            sources.append((RuleSource("system", "system", version=version), data["instructions"]))
         meta = data.get("metadata") or {}
         session = meta.get("session_id") if isinstance(meta, dict) else None
         task_scope = stable_digest(session or data.get("session_id") or "", data.get("user") or "")
@@ -582,6 +591,21 @@ class StepCheck:
         log, last, calls, folders, files, self.past, self.ids = [], {}, {}, {}, [], [], []
         self.skills, self.bindings, self.loaded, self.task, self.fresh = skills, bindings, set(), "", False
         self.arrived, self.guides, self.used, self.origin = [], [], [], None
+
+        def add_prompt(role, body):
+            version = task_scope if role == "user" else stable_digest(prompt_version, body)
+            for source, part in inline_guides(role, body):
+                if source:
+                    # An inline guide never grants authority to files named in its text.
+                    guide = (source, part)
+                    sources.append(guide)
+                    self.arrived.append(guide)
+                    self.guides.append(guide)
+                elif not part.startswith((MARK, ia.MARK)):
+                    sources.append((RuleSource(role, role, version=version), part))
+
+        if isinstance(data.get("instructions"), str):
+            add_prompt("system", data["instructions"])
         before = None
         for idx, m in enumerate(ms):
             role, content = m.get("role"), text(m.get("content"))
@@ -597,19 +621,10 @@ class StepCheck:
                         self.guides, self.origin = [], None
                 else:
                     self.fresh = False
-                while (inline := INLINE.match(effective)) and NAME.fullmatch(inline[1]):
-                    # Inline guides have user authority even if they name a catalog skill.
-                    source = RuleSource("skill", "user", inline[1], version=stable_digest(inline[2]))
-                    guide = (source, inline[2])
-                    sources.append(guide)
-                    self.arrived.append(guide)
-                    self.guides.append(guide)
-                    effective = effective[inline.end():].strip()
             elif role in ("assistant", "tool"):
                 before = role
-            if role in ("system", "developer", "user") and effective and not effective.startswith((MARK, ia.MARK)):
-                version = task_scope if role == "user" else stable_digest(prompt_version, effective)
-                sources.append((RuleSource(role, role, version=version), effective))
+            if role in ("system", "developer", "user") and effective:
+                add_prompt(role, effective)
             elif role == "assistant":
                 calls, self.arrived = paired_calls(ms, idx), []
                 self.fresh = self.fresh and not calls

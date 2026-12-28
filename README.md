@@ -180,6 +180,16 @@ The console defaults to **Live**. It updates on new events and checks for change
 
 The skill view counts each refused trace once per affected skill. If the model overrides any rule from that skill, the trace counts as an override for the skill.
 
+### Identify the skill behind an instruction
+
+Look for **Skill:** beside the instruction in **Sessions & Traces** or **Cache Inspector**. StepGuard records the name from a recognized skill load, a reference file, or a leading `<skill>` or `<skill_content>` block. A skill catalog alone does not tell StepGuard which skill supplied a particular instruction.
+
+**Legacy · Unknown source** means the record predates source tracking. If you know the skill, select **Assign skill** beside that instruction. Enter the skill name. Select **Save**. Use **Edit skill** to change or remove the label.
+
+- A trace label applies to one instruction in one trace. It appears in **Top Refusals** and trace exports.
+- A cache label applies to one legacy entry. You can filter and invalidate that entry by skill.
+- Manual labels never change enforcement or assign a skill to other records with identical text.
+
 **How much did the check cost?** The trace shows classifier calls and tokens by source. **Shared** covers checks across sources, such as the review of the complete proposal. Hidden retry tokens come from the discarded attempt. Use **Overview** for totals because several rules can share a trace or classifier call.
 
 ### Why the same instruction can appear twice
@@ -348,7 +358,9 @@ curl -N http://127.0.0.1:4011/api/stream
 | `GET /api/sessions` | List sessions. Use `search` to filter the results. |
 | `GET /api/traces` | Filter by `route`, `model`, `client`, `session_id`, `only_refused`, `rule`, `skill`, or `source_id`. |
 | `GET /api/traces/{id}` | Inspect the proposal, rule sources, classifier results, and retry. |
+| `PUT /api/traces/{id}/skill` | Label one legacy instruction with `{"line":"exact instruction","skill":"review"}`. Use an empty skill name to remove the label. |
 | `GET /api/cache` | Filter entries with `q`, `kind`, `skill`, `source_type`, `non_empty`, or `limit`. |
+| `PUT /api/cache/{key}/skill` | Label one legacy cache entry with `{"skill":"review"}`. Use an empty skill name to remove the label. |
 | `DELETE /api/cache/{key}` | Remove one cached result. |
 | `DELETE /api/cache/skill?skill=NAME` | Remove all versions and references for one skill. |
 | `DELETE /api/cache` | Clear the entire cache. |

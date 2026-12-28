@@ -26,7 +26,10 @@ URI_CATALOG = re.compile(r"<skills>(.*?)</skills>", re.DOTALL)
 URI_SKILL = re.compile(r"^[ \t]*-[ \t]+([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}):[ \t]+(.+)$", re.MULTILINE)
 BULLET = re.compile(r"^[ \t]*[-*][ \t].*$", re.MULTILINE)
 BLOCK = re.compile(r"<skill\b([^>]*)>(.*?)</skill>", re.DOTALL)
-INLINE = re.compile(r"""\s*<skill\b[^>]*?\bname=["']([^"']+)["'][^>]*>(.*?)</skill>""", re.DOTALL)
+INLINE = re.compile(
+    r"""\s*<(?P<tag>skill|skill_content)\b[^>]*?\sname=["'](?P<name>[^"']+)["'][^>]*>"""
+    r"""(?P<body>.*?)</(?P=tag)>""", re.DOTALL,
+)
 CONTINUE = re.compile(
     r"(?:yes(?:,? please)?|please do|go ahead|continue|keep going|proceed|yes,? go ahead)[.! ]*",
     re.IGNORECASE,
@@ -146,7 +149,7 @@ def loaders(tools, skills, paths, intents):
         keys = (
             ("path", "file_path", "filePath", "filename")
             if kind in READERS
-            else ("name", "skill", "skill_name", *required)
+            else ("name", "skill", "skill_name", "id", *required)
         )
         key = next((k for k in keys if k in props and _string_schema(props[k])), None)
         allowed = {key, "i"} if name in intents else {key}
@@ -565,12 +568,13 @@ class WorkflowPolicy:
                 if tracker and not CONTINUE.fullmatch(q):
                     tracker.reset()
                 while block := INLINE.match(q):
-                    if block[1] in skills and block[2].strip():
-                        inline.append(block[1])
+                    name, body = block["name"], block["body"].strip()
+                    if name in skills and body:
+                        inline.append(name)
                         if tracker and features.enabled("skill_guides"):
-                            tracker.load(block[1], block[2].strip(), inline=True)
-                        referenced[block[1]] = offered.intersection(
-                            re.findall(r"[A-Za-z0-9_-]+", block[2][:65536])
+                            tracker.load(name, body, inline=True)
+                        referenced[name] = offered.intersection(
+                            re.findall(r"[A-Za-z0-9_-]+", body[:65536])
                         )
                     q = q[block.end() :].strip()
                 if inline:

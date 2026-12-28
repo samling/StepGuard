@@ -272,6 +272,23 @@ class KnownCache:
                 "SELECT DISTINCT skill FROM known_cache WHERE skill != '' ORDER BY skill"
             )]
 
+    def label_legacy(self, key, skill):
+        """Annotate one pre-upgrade entry. Its old key can never satisfy a current lookup."""
+        with self._lock:
+            conn = self._conn_fn()
+            with conn:
+                changed = conn.execute(
+                    "UPDATE known_cache SET skill=? WHERE key=? AND source_type='legacy'", (skill, key)
+                ).rowcount
+                if not changed:
+                    return False
+                conn.execute("UPDATE cache_revision SET rev=rev+1 WHERE id=1")
+            if key in self._meta:
+                kind, preview, _ = self._meta[key]
+                self._meta[key] = kind, preview, RuleSource(skill=skill)
+        self._notify("label", key)
+        return True
+
     def invalidate_skill(self, skill):
         """Delete all versions of one skill and its references, including proxy-only writes."""
         if not skill or not skill.strip():
@@ -840,6 +857,28 @@ class Storage:
         rec["overruled"] = bool(rec.get("overruled"))
         return rec
 
+    def label_legacy_rule(self, trace_id, line, skill):
+        """A label belongs to one occurrence, never to every rule with the same wording."""
+        with self._lock, self._conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT broken_lines_json, rule_sources_json FROM traces WHERE id=?", (trace_id,)
+            ).fetchone()
+            if not row or line not in json.loads(row[0]):
+                return False
+            sources = json.loads(row[1])
+            if any(s.get("source_type") != "manual" for s in sources.get(line, [])):
+                return False
+            if skill:
+                source = RuleSource("manual", skill=skill)
+                sources[line] = [{**asdict(source), "source_id": source.cache_key()}]
+            else:
+                sources.pop(line, None)
+            conn.execute("UPDATE traces SET rule_sources_json=? WHERE id=?",
+                         (json.dumps(sources, ensure_ascii=False), trace_id))
+        self._publish({"type": "attribution", "id": trace_id})
+        return True
+
     def _trace_filter(
         self,
         *,
@@ -855,9 +894,15 @@ class Storage:
     ):
         where, params = self._where(window_s, route, model, client, session_id, only_refused)
         if source_id == "legacy":
-            where += " AND rule_sources_json = '{}'"
-            source_id = ""
-        if skill or source_id:
+            # A single trace may contain both labeled and unlabeled legacy rules.
+            where += """ AND EXISTS (SELECT 1 FROM json_each(broken_lines_json) AS rule
+                         WHERE instr(lower(rule.value), ?) > 0 AND NOT EXISTS (
+                           SELECT 1 FROM json_each(rule_sources_json) AS line
+                           WHERE line.key=rule.value AND json_array_length(line.value)>0))"""
+            params.append(rule_query.lower())
+            if skill:
+                where += " AND 0"
+        elif skill or source_id:
             where += """ AND EXISTS (SELECT 1 FROM json_each(rule_sources_json) AS line,
                          json_each(line.value) AS src WHERE instr(lower(line.key), ?) > 0"""
             params.append(rule_query.lower())
