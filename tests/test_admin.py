@@ -53,11 +53,13 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
         self.storage.known.set_with_meta(k1, [{"tools": ["read"]}], kind="wanted", preview="Use read instead of cat.")
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://admin") as client:
-            # Web UI HTML
+            # Web UI HTML (subpath-safe for reverse proxies like Caddy /stepguard/*)
             ui = await client.get("/")
             self.assertEqual(ui.status_code, 200)
             self.assertIn("StepGuard", ui.text)
-            self.assertIn("/api/stream", ui.text)
+            self.assertIn('api("/api/stream")', ui.text)
+            self.assertNotIn('fetch("/api/', ui.text)
+            self.assertNotIn("fetch(`/api/", ui.text)
 
             # Health
             h = await client.get("/health")

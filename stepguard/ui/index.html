@@ -461,10 +461,13 @@ function renderTopRules(rules) {
   });
 }
 
+const BASE = window.location.pathname.replace(/\/+$/, "");
+const api = (p) => `${BASE}${p}`;
+
 async function loadOverview() {
   const [sumRes, rulesRes] = await Promise.all([
-    fetch(`/api/summary?${qs()}`),
-    fetch(`/api/rules?${qs({ limit: 25 })}`),
+    fetch(api(`/api/summary?${qs()}`)),
+    fetch(api(`/api/rules?${qs({ limit: 25 })}`)),
   ]);
   const s = await sumRes.json();
   const { rules } = await rulesRes.json();
@@ -480,8 +483,8 @@ async function loadOverview() {
 async function loadSessionsAndTraces() {
   const search = document.getElementById("sess-search").value.trim();
   const [sessRes, traceRes] = await Promise.all([
-    fetch(`/api/sessions?${qs({ search, limit: 60 })}`),
-    fetch(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, limit: 120 })}`),
+    fetch(api(`/api/sessions?${qs({ search, limit: 60 })}`)),
+    fetch(api(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, limit: 120 })}`)),
   ]);
   const { sessions } = await sessRes.json();
   const { traces } = await traceRes.json();
@@ -550,7 +553,7 @@ async function loadCache() {
   const q = document.getElementById("cache-q").value.trim();
   const kind = document.getElementById("cache-kind").value;
   const nonEmpty = document.getElementById("cache-nonempty").checked ? 1 : 0;
-  const res = await fetch(`/api/cache?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&non_empty=${nonEmpty}&limit=150`);
+  const res = await fetch(api(`/api/cache?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&non_empty=${nonEmpty}&limit=150`));
   const data = await res.json();
   const st = data.stats;
   document.getElementById("cache-summary").textContent =
@@ -573,12 +576,12 @@ async function loadCache() {
 }
 
 async function invalidateKey(key) {
-  await fetch(`/api/cache/${encodeURIComponent(key)}`, { method: "DELETE" });
+  await fetch(api(`/api/cache/${encodeURIComponent(key)}`), { method: "DELETE" });
   loadCache();
 }
 
 async function openTrace(id) {
-  const res = await fetch(`/api/traces/${id}`);
+  const res = await fetch(api(`/api/traces/${id}`));
   if (!res.ok) return;
   const t = await res.json();
   document.getElementById("drawer-title").textContent = `Trace #${t.id} — Step ${t.step_num}`;
@@ -644,7 +647,7 @@ function refreshActive() {
 function connectSSE() {
   const dot = document.getElementById("sse-dot");
   const lbl = document.getElementById("sse-label");
-  const es = new EventSource("/api/stream");
+  const es = new EventSource(api("/api/stream"));
   es.onopen = () => { dot.classList.add("live"); lbl.textContent = "live"; };
   es.onmessage = (ev) => {
     try {
@@ -688,14 +691,14 @@ document.getElementById("cache-kind").addEventListener("change", loadCache);
 document.getElementById("cache-nonempty").addEventListener("change", loadCache);
 document.getElementById("btn-cache-clear").addEventListener("click", async () => {
   if (!confirm("Clear all cached KNOWN rule classifications? Next steps will re-classify once.")) return;
-  await fetch("/api/cache", { method: "DELETE" });
+  await fetch(api("/api/cache"), { method: "DELETE" });
   loadCache();
 });
 document.getElementById("drawer-close").addEventListener("click", () => document.getElementById("drawer-bg").classList.remove("open"));
 document.getElementById("drawer-bg").addEventListener("click", (e) => { if (e.target.id === "drawer-bg") e.target.classList.remove("open"); });
 
 // Preload recent traces into the live feed on page load so it isn't empty on refresh.
-fetch("/api/traces?window=86400&limit=40").then((r) => r.json()).then((d) => {
+fetch(api("/api/traces?window=86400&limit=40")).then((r) => r.json()).then((d) => {
   if (d.traces && d.traces.length) {
     state.liveEvents = d.traces;
     renderLiveTable();
