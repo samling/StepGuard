@@ -10,6 +10,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from contextlib import suppress
+from dataclasses import asdict, dataclass
 
 logger = logging.getLogger("stepguard")
 
@@ -21,6 +22,24 @@ def stable_digest(*parts):
         h.update(str(part).encode("utf-8", "replace"))
         h.update(b"\0")
     return h.hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class RuleSource:
+    source_type: str = "legacy"
+    role: str = ""
+    skill: str = ""
+    source_path: str = ""
+    version: str = ""
+
+    def cache_key(self, *parts):
+        return stable_digest(self.source_type, self.role, self.skill, self.source_path, self.version, *parts)
+
+    @classmethod
+    def from_record(cls, record):
+        """Select the stable identity, excluding per-trace reasons, outcomes and costs."""
+        return cls(record.get("source_type", "legacy"), record.get("role", ""), record.get("skill", ""),
+                   record.get("source_path", ""), record.get("version", ""))
 
 
 class EventBus:
@@ -56,15 +75,22 @@ class EventBus:
 class KnownCache:
     """In-memory LRU backed by SQLite WAL `known_cache` table, compatible with OrderedDict calls."""
 
-    def __init__(self, conn_fn, lock: threading.RLock, capacity=32768):
+    def __init__(self, conn_fn, lock: threading.RLock, capacity=32768, on_change=None):
         self._conn_fn = conn_fn
         self._lock = lock
         self.capacity = max(1, int(capacity))
+        self._on_change = on_change
         self._mem: OrderedDict[str, object] = OrderedDict()
-        self._meta: dict[str, tuple[str, str]] = {}
+        self._meta: dict[str, tuple[str, str, RuleSource]] = {}
         self.hits = 0
         self.misses = 0
         self._load()
+
+    def _notify(self, action: str, key: str = ""):
+        callback = self._on_change
+        if callback is not None:
+            with suppress(Exception):
+                callback(action, key)
 
     def _load(self):
         conn = self._conn_fn()
@@ -73,25 +99,52 @@ class KnownCache:
         with self._lock:
             try:
                 rows = conn.execute(
-                    "SELECT key, value, kind, preview FROM known_cache ORDER BY touched ASC"
+                    "SELECT key, value, kind, preview, source_type, role, skill, source_path, version "
+                    "FROM known_cache ORDER BY touched ASC"
                 ).fetchall()
-                for k, raw, kind, preview in rows[-self.capacity:]:
+                for k, raw, kind, preview, *source in rows[-self.capacity:]:
                     try:
                         self._mem[k] = json.loads(raw)
-                        self._meta[k] = (kind or "", preview or "")
+                        self._meta[k] = (kind or "", preview or "", RuleSource(*source))
                     except ValueError:
                         continue
             except sqlite3.Error as exc:
                 logger.warning("known_cache=load_failed cause=%s", type(exc).__name__)
 
-    def __contains__(self, key):
+    def reload(self):
+        """Reload entries after another process invalidates or clears the cache."""
         with self._lock:
-            hit = key in self._mem
-            if hit:
-                self.hits += 1
-            else:
-                self.misses += 1
-            return hit
+            self._mem.clear()
+            self._meta.clear()
+            self._load()
+
+    def __contains__(self, key):
+        return key in self.lookup_keys([key])
+
+    def lookup_keys(self, keys):
+        """Count one probe per classification. Batch the disk writes for a prompt."""
+        keys = set(keys)
+        with self._lock:
+            hits = {k for k in keys if k in self._mem}
+            for k in hits:
+                self._mem.move_to_end(k)
+            misses = len(keys) - len(hits)
+            self.hits += len(hits)
+            self.misses += misses
+            conn = self._conn_fn()
+            if keys and conn is not None:
+                now = time.time()
+                try:
+                    with conn:
+                        conn.executemany(
+                            "UPDATE known_cache SET hits=hits+1, last_used=?, touched=? WHERE key=?",
+                            ((now, now, key) for key in hits),
+                        )
+                        conn.execute("UPDATE cache_revision SET hits=hits+?, misses=misses+? WHERE id=1",
+                                     (len(hits), misses))
+                except sqlite3.Error as exc:
+                    logger.warning("known_cache=usage_failed cause=%s", type(exc).__name__)
+            return hits
 
     def has_quiet(self, key) -> bool:
         with self._lock:
@@ -118,21 +171,19 @@ class KnownCache:
             self._mem.move_to_end(key)
             return self._mem[key]
 
-    def set_with_meta(self, key, value, kind="", preview=""):
-        self._put(key, value, kind=kind, preview=preview)
+    def set_with_meta(self, key, value, kind="", preview="", source=RuleSource()):
+        self._put(key, value, kind, preview, source)
 
     def __setitem__(self, key, value):
-        kind, preview = self._meta.get(key, ("", ""))
-        self._put(key, value, kind=kind, preview=preview)
+        self._put(key, value, *self._meta.get(key, ("", "", RuleSource())))
 
-    def _put(self, key, value, kind="", preview=""):
+    def _put(self, key, value, kind, preview, source):
         now = time.time()
         clean_preview = " ".join(str(preview or "").split())[:200]
         with self._lock:
             self._mem[key] = value
             self._mem.move_to_end(key)
-            if kind or clean_preview:
-                self._meta[key] = (kind or self._meta.get(key, ("", ""))[0], clean_preview or self._meta.get(key, ("", ""))[1])
+            self._meta[key] = (kind, clean_preview, source)
             evicted = []
             while len(self._mem) > self.capacity:
                 old_k, _ = self._mem.popitem(last=False)
@@ -142,10 +193,14 @@ class KnownCache:
             if conn is not None:
                 try:
                     raw = json.dumps(value, ensure_ascii=False)
-                    k_meta, p_meta = self._meta.get(key, ("", ""))
                     conn.execute(
-                        "INSERT OR REPLACE INTO known_cache (key, value, kind, preview, touched) VALUES (?, ?, ?, ?, ?)",
-                        (key, raw, k_meta, p_meta, now),
+                        """INSERT INTO known_cache
+                           (key, value, kind, preview, touched, source_type, role, skill, source_path, version)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(key) DO UPDATE SET value=excluded.value, kind=excluded.kind,
+                           preview=excluded.preview, touched=excluded.touched""",
+                        (key, raw, kind, clean_preview, now, source.source_type, source.role,
+                         source.skill, source.source_path, source.version),
                     )
                     if evicted:
                         conn.executemany("DELETE FROM known_cache WHERE key = ?", [(k,) for k in evicted])
@@ -162,16 +217,36 @@ class KnownCache:
             key, val = self._mem.popitem(last=last)
             self._meta.pop(key, None)
             self._delete_db(key)
-            return key, val
+        self._notify("delete", key)
+        return key, val
 
     def pop(self, key, *args):
+        missing = object()
         with self._lock:
             existed = key in self._mem
-            val = self._mem.pop(key, *args)
+            if existed:
+                val = self._mem.pop(key)
+            else:
+                val = args[0] if args else missing
+                # The admin service may not have this key in memory yet when the proxy wrote it.
+                conn = self._conn_fn()
+                if conn is not None:
+                    with suppress(sqlite3.Error):
+                        row = conn.execute("SELECT value FROM known_cache WHERE key = ?", (key,)).fetchone()
+                        if row is not None:
+                            existed = True
+                            try:
+                                val = json.loads(row[0])
+                            except (TypeError, ValueError):
+                                val = row[0]
             self._meta.pop(key, None)
             if existed:
                 self._delete_db(key)
-            return val
+        if existed:
+            self._notify("delete", key)
+        if val is missing:
+            raise KeyError(key)
+        return val
 
     def _delete_db(self, key):
         conn = self._conn_fn()
@@ -189,28 +264,62 @@ class KnownCache:
                 with suppress(sqlite3.Error):
                     conn.execute("DELETE FROM known_cache")
                     conn.commit()
+        self._notify("clear")
 
-    def search(self, query="", kind="", non_empty_only=False, limit=100):
+    def skills(self):
+        with self._lock:
+            return [r[0] for r in self._conn_fn().execute(
+                "SELECT DISTINCT skill FROM known_cache WHERE skill != '' ORDER BY skill"
+            )]
+
+    def invalidate_skill(self, skill):
+        """Delete all versions of one skill and its references, including proxy-only writes."""
+        if not skill or not skill.strip():
+            raise ValueError("A skill name is required")
+        with self._lock:
+            conn = self._conn_fn()
+            with conn:
+                count = conn.execute("DELETE FROM known_cache WHERE skill = ?", (skill,)).rowcount
+                if count:
+                    conn.execute("UPDATE cache_revision SET rev=rev+1 WHERE id=1")
+            for key, (_, _, source) in list(self._meta.items()):
+                if source.skill == skill:
+                    self._mem.pop(key, None)
+                    del self._meta[key]
+        if count:
+            self._notify("invalidate_skill", skill)
+        return count
+
+    def search(self, query="", kind="", non_empty_only=False, limit=100, *, skill="", source_type=""):
         q = (query or "").strip().lower()
         kfilter = (kind or "").strip().lower()
         conn = self._conn_fn()
         items = []
         with self._lock:
             if conn is not None:
-                sql = "SELECT key, value, kind, preview, touched FROM known_cache WHERE 1=1"
+                sql = ("SELECT key, value, kind, preview, touched, hits, last_used, "
+                       "source_type, role, skill, source_path, version FROM known_cache WHERE 1=1")
                 params = []
+                if skill:
+                    sql += " AND skill = ?"
+                    params.append(skill)
+                if source_type:
+                    sql += " AND source_type = ?"
+                    params.append(source_type)
                 if kfilter:
                     sql += " AND lower(kind) = ?"
                     params.append(kfilter)
                 if q:
-                    sql += " AND (lower(preview) LIKE ? OR lower(value) LIKE ? OR key LIKE ?)"
+                    sql += " AND (lower(preview) LIKE ? OR lower(value) LIKE ? OR key LIKE ? OR lower(skill) LIKE ? OR lower(source_path) LIKE ?)"
                     like = f"%{q}%"
-                    params.extend([like, like, like])
+                    params.extend([like] * 5)
                 if non_empty_only:
                     sql += " AND value NOT IN ('[]', '{}', 'false', 'null')"
-                sql += " ORDER BY touched DESC LIMIT ?"
-                params.append(max(1, min(500, int(limit))))
-                for k, raw, knd, prev, touched in conn.execute(sql, params).fetchall():
+                sql += " ORDER BY touched DESC"
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(max(1, min(5000, int(limit))))
+                for k, raw, knd, prev, touched, hits, last_used, *source in conn.execute(sql, params):
                     with suppress(ValueError):
                         items.append(
                             {
@@ -219,12 +328,17 @@ class KnownCache:
                                 "preview": prev or "",
                                 "value": json.loads(raw),
                                 "touched": touched,
+                                "hits": hits,
+                                "last_used": last_used,
+                                **asdict(RuleSource(*source)),
                             }
                         )
             else:
                 for k in reversed(list(self._mem.keys())):
                     val = self._mem[k]
-                    knd, prev = self._meta.get(k, ("", ""))
+                    knd, prev, source = self._meta[k]
+                    if (skill and source.skill != skill) or (source_type and source.source_type != source_type):
+                        continue
                     if kfilter and knd.lower() != kfilter:
                         continue
                     if non_empty_only and val in ([], {}, False, None):
@@ -232,8 +346,9 @@ class KnownCache:
                     raw = json.dumps(val, ensure_ascii=False)
                     if q and q not in prev.lower() and q not in raw.lower() and q not in k:
                         continue
-                    items.append({"key": k, "kind": knd, "preview": prev, "value": val, "touched": 0.0})
-                    if len(items) >= limit:
+                    items.append({"key": k, "kind": knd, "preview": prev, "value": val,
+                                  "touched": 0.0, "hits": 0, "last_used": None, **asdict(source)})
+                    if limit is not None and len(items) >= limit:
                         break
         return items
 
@@ -241,15 +356,39 @@ class KnownCache:
         with self._lock:
             total = len(self._mem)
             non_empty = sum(1 for v in self._mem.values() if v not in ([], {}, False, None))
-            by_kind = Counter(knd or "unlabeled" for knd, _ in self._meta.values())
-            lookups = self.hits + self.misses
+            by_kind = Counter(knd or "unlabeled" for knd, _, _ in self._meta.values())
+            hits, misses = self.hits, self.misses
+            # In the separate admin process the DB is the source of truth for cache contents.
+            conn = self._conn_fn()
+            if conn is not None:
+                try:
+                    hits, misses = conn.execute("SELECT hits, misses FROM cache_revision WHERE id=1").fetchone()
+                    row = conn.execute(
+                        "SELECT COUNT(*), "
+                        "SUM(CASE WHEN value NOT IN ('[]', '{}', 'false', 'null') THEN 1 ELSE 0 END) "
+                        "FROM known_cache"
+                    ).fetchone()
+                    if row is not None:
+                        total = int(row[0] or 0)
+                        non_empty = int(row[1] or 0)
+                    by_kind = Counter(
+                        {
+                            (knd or "unlabeled"): int(count or 0)
+                            for knd, count in conn.execute(
+                                "SELECT kind, COUNT(*) FROM known_cache GROUP BY kind"
+                            ).fetchall()
+                        }
+                    )
+                except sqlite3.Error:
+                    pass
+            lookups = hits + misses
             return {
                 "size": total,
                 "capacity": self.capacity,
                 "non_empty": non_empty,
-                "hits": self.hits,
-                "misses": self.misses,
-                "hit_rate": round(self.hits / lookups, 4) if lookups else None,
+                "hits": hits,
+                "misses": misses,
+                "hit_rate": round(hits / lookups, 4) if lookups else None,
                 "by_kind": dict(by_kind),
             }
 
@@ -306,6 +445,19 @@ CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_traces_model ON traces(model, created_at);
 CREATE INDEX IF NOT EXISTS idx_traces_broken ON traces(broken_count, created_at);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+
+CREATE TABLE IF NOT EXISTS cache_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    rev INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO cache_revision (id, rev) VALUES (1, 0);
 """
 
 
@@ -337,7 +489,103 @@ class Storage:
         self.bus = EventBus()
         self._writes_since_prune = 0
         self._open()
-        self.known = KnownCache(lambda: self._conn, self._lock, capacity=known_capacity)
+        self._cache_rev = self._read_cache_revision()
+        self.known = KnownCache(
+            lambda: self._conn,
+            self._lock,
+            capacity=known_capacity,
+            on_change=self._on_cache_change,
+        )
+
+    def _read_cache_revision(self) -> int:
+        with self._lock:
+            if self._conn is None:
+                return 0
+            with suppress(sqlite3.Error):
+                row = self._conn.execute("SELECT rev FROM cache_revision WHERE id = 1").fetchone()
+                if row:
+                    return int(row[0] or 0)
+        return 0
+
+    def _bump_cache_revision(self) -> None:
+        with self._lock:
+            if self._conn is None:
+                return
+            with suppress(sqlite3.Error):
+                self._conn.execute(
+                    "INSERT INTO cache_revision (id, rev) VALUES (1, 1) "
+                    "ON CONFLICT(id) DO UPDATE SET rev = rev + 1"
+                )
+                self._conn.commit()
+                self._cache_rev = self._read_cache_revision()
+
+    def sync_known(self) -> bool:
+        """Reload the in-memory KNOWN cache when an admin process changed it."""
+        rev = self._read_cache_revision()
+        if rev != self._cache_rev:
+            self._cache_rev = rev
+            self.known.reload()
+            return True
+        return False
+
+    def _on_cache_change(self, action: str, key: str = "") -> None:
+        if action in ("delete", "clear"):
+            self._bump_cache_revision()
+        self._publish(
+            {
+                "type": "cache",
+                "action": action,
+                ("skill" if action == "invalidate_skill" else "key"): key,
+                "ts": time.time(),
+                "stats": self.known.stats(),
+            }
+        )
+
+    def _publish(self, event: dict) -> None:
+        """Publish to local subscribers and persist for admin processes watching the same DB."""
+        event_id = None
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    cur = self._conn.execute(
+                        "INSERT INTO events (created_at, payload) VALUES (?, ?)",
+                        (time.time(), json.dumps(event, ensure_ascii=False)),
+                    )
+                    event_id = cur.lastrowid
+                    self._conn.commit()
+                except (sqlite3.Error, TypeError, ValueError) as exc:
+                    logger.warning("events=write_failed cause=%s", type(exc).__name__)
+        local = {**event, "_eid": int(event_id)} if event_id is not None else event
+        self.bus.publish(local)
+
+    def latest_event_id(self) -> int:
+        with self._lock:
+            if self._conn is None:
+                return 0
+            with suppress(sqlite3.Error):
+                row = self._conn.execute("SELECT MAX(id) FROM events").fetchone()
+                if row:
+                    return int(row[0] or 0)
+        return 0
+
+    def poll_events(self, after_id: int = 0, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if self._conn is None:
+                return []
+            with suppress(sqlite3.Error):
+                rows = self._conn.execute(
+                    "SELECT id, payload FROM events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (int(after_id), max(1, min(1000, int(limit)))),
+                ).fetchall()
+                out = []
+                for eid, raw in rows:
+                    with suppress(ValueError):
+                        event = json.loads(raw)
+                        if isinstance(event, dict):
+                            event["_eid"] = int(eid)
+                            out.append(event)
+                return out
+        return []
 
     def _open(self):
         target = self.db_path or ":memory:"
@@ -364,9 +612,29 @@ class Storage:
             self._conn = conn
 
     def _migrate(self, conn: sqlite3.Connection):
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(traces)").fetchall()}
-        if "finish_reason" not in cols:
-            conn.execute("ALTER TABLE traces ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''")
+        # Both services can start against the same pre-upgrade database.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for table, fields in {
+                "traces": {"finish_reason": "TEXT NOT NULL DEFAULT ''",
+                           "rule_sources_json": "TEXT NOT NULL DEFAULT '{}'",
+                           "classifier_sources_json": "TEXT NOT NULL DEFAULT '[]'"},
+                "known_cache": {
+                    "source_type": "TEXT NOT NULL DEFAULT 'legacy'",
+                    "role": "TEXT NOT NULL DEFAULT ''",
+                    "skill": "TEXT NOT NULL DEFAULT ''",
+                    "source_path": "TEXT NOT NULL DEFAULT ''",
+                    "version": "TEXT NOT NULL DEFAULT ''",
+                    "hits": "INTEGER NOT NULL DEFAULT 0",
+                    "last_used": "REAL",
+                },
+                "cache_revision": {"hits": "INTEGER NOT NULL DEFAULT 0", "misses": "INTEGER NOT NULL DEFAULT 0"},
+            }.items():
+                cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, definition in fields.items():
+                    if name not in cols:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_known_skill ON known_cache(skill)")
 
     def close(self):
         with self._lock:
@@ -379,6 +647,15 @@ class Storage:
         now = float(row.get("created_at") or time.time())
         calls = row.get("calls") or []
         broken_lines = row.get("broken_lines") or []
+        rule_sources = {
+            line: [{**s, "source_id": RuleSource.from_record(s).cache_key()} for s in sources]
+            for line, sources in (row.get("rule_sources") or {}).items()
+        }
+        classifier_sources = row.get("classifier_sources") or []
+        if classifier_sources:
+            row = dict(row)
+            for field in ("calls", "prompt_tokens", "completion_tokens", "cached_tokens"):
+                row[f"classifier_{field}"] = sum(u[field] for u in classifier_sources)
         why = row.get("why") or []
         reasons = row.get("reasons") or {}
         second_calls = row.get("second_calls")
@@ -417,6 +694,8 @@ class Storage:
             int(row.get("workflow_notices") or 0),
             str(row.get("finish_reason") or "")[:40],
             (str(row["error"])[:200] if row.get("error") else None),
+            json.dumps(rule_sources, ensure_ascii=False),
+            json.dumps(classifier_sources, ensure_ascii=False),
         )
         trace_id = 0
         with self._lock:
@@ -430,8 +709,8 @@ class Storage:
                         check_ms, total_ms, classifier_calls, classifier_prompt_tokens,
                         classifier_completion_tokens, classifier_cached_tokens, main_prompt_tokens,
                         main_completion_tokens, hidden_retry_tokens, known_hits, known_misses,
-                        workflow_stage, workflow_notices, finish_reason, error
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        workflow_stage, workflow_notices, finish_reason, error, rule_sources_json, classifier_sources_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     payload,
                 )
@@ -456,6 +735,8 @@ class Storage:
                                 "calls": calls,
                                 "answer": payload[11],
                                 "lines": broken_lines,
+                                "rule_sources": rule_sources,
+                                "classifier_sources": classifier_sources,
                                 "why": why,
                                 "seconds": round(payload[19] / 1000.0, 2),
                                 "second": second_calls,
@@ -484,16 +765,18 @@ class Storage:
             "calls": calls,
             "broken_count": payload[12],
             "broken_lines": broken_lines,
+            "rule_sources": rule_sources,
             "second_calls": second_calls,
             "overruled": bool(payload[18]),
             "check_ms": payload[19],
             "total_ms": payload[20],
             "classifier_calls": payload[21],
+            "classifier_sources": classifier_sources,
             "hidden_retry_tokens": payload[27],
             "finish_reason": payload[32],
             "error": payload[33],
         }
-        self.bus.publish(event)
+        self._publish(event)
         return trace_id
 
     def prune(self):
@@ -506,6 +789,10 @@ class Storage:
                 self._conn.execute(
                     "DELETE FROM traces WHERE id NOT IN (SELECT id FROM traces ORDER BY id DESC LIMIT ?)",
                     (self.max_traces,),
+                )
+                self._conn.execute("DELETE FROM events WHERE created_at < ?", (cutoff,))
+                self._conn.execute(
+                    "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 5000)"
                 )
                 self._conn.commit()
 
@@ -535,6 +822,8 @@ class Storage:
         for src, dst in (
             ("calls_json", "calls"),
             ("broken_lines_json", "broken_lines"),
+            ("rule_sources_json", "rule_sources"),
+            ("classifier_sources_json", "classifier_sources"),
             ("why_json", "why"),
             ("reasons_json", "reasons"),
             ("second_calls_json", "second_calls"),
@@ -551,6 +840,67 @@ class Storage:
         rec["overruled"] = bool(rec.get("overruled"))
         return rec
 
+    def _trace_filter(
+        self,
+        *,
+        window_s=None,
+        route="",
+        model="",
+        client="",
+        session_id="",
+        only_refused=False,
+        rule_query="",
+        skill="",
+        source_id="",
+    ):
+        where, params = self._where(window_s, route, model, client, session_id, only_refused)
+        if source_id == "legacy":
+            where += " AND rule_sources_json = '{}'"
+            source_id = ""
+        if skill or source_id:
+            where += """ AND EXISTS (SELECT 1 FROM json_each(rule_sources_json) AS line,
+                         json_each(line.value) AS src WHERE instr(lower(line.key), ?) > 0"""
+            params.append(rule_query.lower())
+            if skill:
+                where += " AND json_extract(src.value, '$.skill') = ?"
+                params.append(skill)
+            if source_id:
+                where += " AND json_extract(src.value, '$.source_id') = ?"
+                params.append(source_id)
+            where += ")"
+        elif rule_query:
+            where += " AND EXISTS (SELECT 1 FROM json_each(broken_lines_json) WHERE instr(lower(value), ?) > 0)"
+            params.append(rule_query.lower())
+        return where, params
+
+    def count_traces(
+        self,
+        *,
+        window_s=None,
+        route="",
+        model="",
+        client="",
+        session_id="",
+        only_refused=False,
+        rule_query="",
+        skill="",
+        source_id="",
+    ) -> int:
+        where, params = self._trace_filter(
+            window_s=window_s,
+            route=route,
+            model=model,
+            client=client,
+            session_id=session_id,
+            only_refused=only_refused,
+            rule_query=rule_query,
+            skill=skill,
+            source_id=source_id,
+        )
+        with self._lock:
+            row = self._conn.execute(f"SELECT COUNT(*) FROM traces WHERE {where}", params).fetchone()
+        return int(row[0] or 0) if row else 0
+
     def list_traces(
         self,
         *,
@@ -561,20 +911,35 @@ class Storage:
         session_id="",
         only_refused=False,
         rule_query="",
+        skill="",
+        source_id="",
         limit=100,
         offset=0,
     ):
-        where, params = self._where(window_s, route, model, client, session_id, only_refused)
-        if rule_query:
-            where += " AND lower(broken_lines_json) LIKE ?"
-            params.append(f"%{rule_query.lower()}%")
-        lim = max(1, min(500, int(limit)))
+        where, params = self._trace_filter(
+            window_s=window_s,
+            route=route,
+            model=model,
+            client=client,
+            session_id=session_id,
+            only_refused=only_refused,
+            rule_query=rule_query,
+            skill=skill,
+            source_id=source_id,
+        )
         off = max(0, int(offset))
+        sql = f"SELECT * FROM traces WHERE {where} ORDER BY created_at DESC, id DESC"
+        query_params = [*params]
+        if limit is None:
+            if off:
+                sql += " LIMIT -1 OFFSET ?"
+                query_params.append(off)
+        else:
+            lim = max(1, min(500, int(limit)))
+            sql += " LIMIT ? OFFSET ?"
+            query_params.extend([lim, off])
         with self._lock:
-            cur = self._conn.execute(
-                f"SELECT * FROM traces WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                [*params, lim, off],
-            )
+            cur = self._conn.execute(sql, query_params)
             cols = [d[0] for d in cur.description]
             return [self._decode_row(cols, row) for row in cur.fetchall()]
 
@@ -586,16 +951,32 @@ class Storage:
                 return None
             return self._decode_row([d[0] for d in cur.description], row)
 
-    def list_sessions(self, *, window_s=None, route="", model="", client="", search="", limit=60):
+    def _session_filter(self, *, window_s=None, route="", model="", client="", search=""):
         where, params = self._where(window_s, route, model, client)
         if search:
             where += " AND (lower(session_label) LIKE ? OR lower(model) LIKE ? OR lower(client) LIKE ?)"
             like = f"%{search.lower()}%"
             params.extend([like, like, like])
-        lim = max(1, min(200, int(limit)))
+        return where, params
+
+    def count_sessions(self, *, window_s=None, route="", model="", client="", search="") -> int:
+        where, params = self._session_filter(
+            window_s=window_s, route=route, model=model, client=client, search=search
+        )
         with self._lock:
-            rows = self._conn.execute(
-                f"""
+            row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT session_id) FROM traces WHERE {where}", params
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def list_sessions(
+        self, *, window_s=None, route="", model="", client="", search="", limit=60, offset=0
+    ):
+        where, params = self._session_filter(
+            window_s=window_s, route=route, model=model, client=client, search=search
+        )
+        off = max(0, int(offset))
+        sql = f"""
                 SELECT
                     session_id,
                     MAX(session_label) AS session_label,
@@ -617,10 +998,18 @@ class Storage:
                 WHERE {where}
                 GROUP BY session_id
                 ORDER BY last_at DESC
-                LIMIT ?
-                """,
-                [*params, lim],
-            ).fetchall()
+                """
+        query_params = [*params]
+        if limit is None:
+            if off:
+                sql += " LIMIT -1 OFFSET ?"
+                query_params.append(off)
+        else:
+            lim = max(1, min(200, int(limit)))
+            sql += " LIMIT ? OFFSET ?"
+            query_params.extend([lim, off])
+        with self._lock:
+            rows = self._conn.execute(sql, query_params).fetchall()
         cols = [
             "session_id", "session_label", "route", "model", "client", "started_at", "last_at",
             "checks", "refused", "overruled", "answer_holds", "errors", "total_check_ms",
@@ -633,28 +1022,54 @@ class Storage:
             out.append(d)
         return out
 
-    def top_rules(self, *, window_s=None, route="", model="", client="", limit=25):
+    def top_rules(self, *, window_s=None, route="", model="", client="", limit=25, skill="", by_skill=False):
         where, params = self._where(window_s, route, model, client, only_refused=True)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT broken_lines_json, overruled, hidden_retry_tokens, check_ms FROM traces WHERE {where}",
+                f"""SELECT broken_lines_json, rule_sources_json, overruled, hidden_retry_tokens, check_ms,
+                    classifier_prompt_tokens + classifier_completion_tokens, classifier_sources_json
+                    FROM traces WHERE {where}""",
                 params,
             ).fetchall()
-        agg: dict[str, dict] = {}
-        for raw, overruled, hidden, check_ms in rows:
+        agg = {}
+        for raw, sources, overruled, hidden, check_ms, tokens, usage in rows:
             with suppress(ValueError):
+                by_line = json.loads(sources)
+                direct_tokens = Counter()
+                direct_calls = Counter()
+                for u in json.loads(usage):
+                    identity = u.get("skill") if by_skill else RuleSource.from_record(u)
+                    direct_tokens[identity] += u["prompt_tokens"] + u["completion_tokens"]
+                    direct_calls[identity] += u["calls"]
+                # Count a trace once for each affected skill, even if several rules fired.
+                groups = {}
+                overrides = set()
                 for rule in json.loads(raw or "[]"):
-                    entry = agg.setdefault(
-                        rule,
-                        {"rule": rule, "fires": 0, "overruled": 0, "obeyed": 0, "hidden_tokens": 0, "total_check_ms": 0},
-                    )
+                    for outcome in by_line.get(rule) or [{}]:
+                        source = RuleSource.from_record(outcome)
+                        if (skill and source.skill != skill) or (by_skill and not source.skill):
+                            continue
+                        identity = source.skill if by_skill else source
+                        key = identity if by_skill else (rule, identity)
+                        groups[key] = identity
+                        if outcome.get("overruled", overruled):
+                            overrides.add(key)
+                for key, identity in groups.items():
+                    if key not in agg:
+                        labels = {"skill": key} if by_skill else {"rule": key[0], **asdict(identity)}
+                        if not by_skill:
+                            labels["source_id"] = "legacy" if identity.source_type == "legacy" else identity.cache_key()
+                        agg[key] = {**labels, "fires": 0, "overruled": 0, "obeyed": 0,
+                                    "hidden_tokens": 0, "total_check_ms": 0, "classifier_tokens": 0,
+                                    "source_classifier_tokens": 0, "source_classifier_calls": 0}
+                    entry = agg[key]
                     entry["fires"] += 1
-                    if overruled:
-                        entry["overruled"] += 1
-                    else:
-                        entry["obeyed"] += 1
-                    entry["hidden_tokens"] += int(hidden or 0)
-                    entry["total_check_ms"] += int(check_ms or 0)
+                    entry["overruled" if key in overrides else "obeyed"] += 1
+                    entry["hidden_tokens"] += hidden
+                    entry["total_check_ms"] += check_ms
+                    entry["classifier_tokens"] += tokens
+                    entry["source_classifier_tokens"] += direct_tokens[identity]
+                    entry["source_classifier_calls"] += direct_calls[identity]
         ranked = sorted(agg.values(), key=lambda x: (-x["fires"], -x["overruled"]))[: max(1, min(100, int(limit)))]
         for e in ranked:
             e["overrule_rate"] = round(e["overruled"] / e["fires"], 3) if e["fires"] else 0.0

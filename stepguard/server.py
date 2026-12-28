@@ -29,16 +29,64 @@ def configure_reranker(cfg: AppConfig):
     reranker.RERANKER_RULE_MIN_SCORE = rr.rule_min_score
 
 
-async def run_servers(cfg: AppConfig):
-    started_at = time.time()
-    configure_reranker(cfg)
-    storage = Storage(
+def build_storage(cfg: AppConfig) -> Storage:
+    return Storage(
         cfg.storage.db_path,
         known_capacity=cfg.storage.known_cache_capacity,
         trace_retention_days=cfg.storage.trace_retention_days,
         max_traces=cfg.storage.max_traces,
         jsonl_mirror_path=cfg.storage.jsonl_mirror_path,
     )
+
+
+async def run_proxy_server(cfg: AppConfig):
+    """Run only the inference proxy service (:4010)."""
+    configure_reranker(cfg)
+    storage = build_storage(cfg)
+    step_check.bind_storage(storage)
+    upstream = UpstreamClient()
+    proxy_app = create_proxy_app(cfg, storage, upstream)
+    proxy_srv = uvicorn.Server(
+        uvicorn.Config(
+            proxy_app,
+            host=cfg.inference_host,
+            port=cfg.inference_port,
+            log_level="warning",
+            access_log=False,
+        )
+    )
+    proxy_srv.install_signal_handlers = lambda: None
+    loop = asyncio.get_running_loop()
+
+    def _shutdown():
+        proxy_srv.should_exit = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _shutdown)
+        except NotImplementedError:
+            pass
+
+    logger.info(
+        "stepguard inference starting inference=%s:%d routes=%s db=%s",
+        cfg.inference_host,
+        cfg.inference_port,
+        sorted(cfg.routes.keys()),
+        cfg.storage.db_path or ":memory:",
+    )
+    try:
+        await proxy_srv.serve()
+    finally:
+        await upstream.aclose()
+        await reranker.aclose()
+        storage.close()
+
+
+async def run_servers(cfg: AppConfig):
+    # Legacy single-process mode: inference proxy + admin UI sharing one Storage object.
+    started_at = time.time()
+    configure_reranker(cfg)
+    storage = build_storage(cfg)
     step_check.bind_storage(storage)
     upstream = UpstreamClient()
 
@@ -98,11 +146,30 @@ async def run_servers(cfg: AppConfig):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="StepGuard standalone instruction-adherence proxy and UI")
+    parser = argparse.ArgumentParser(description="StepGuard standalone instruction-adherence proxy service")
     parser.add_argument("--config", "-c", default=None, help="Path to config.yaml")
+    parser.add_argument(
+        "--with-admin",
+        action="store_true",
+        help="Also run the admin UI in this process (legacy single-process mode)",
+    )
+    parser.add_argument(
+        "--admin-only",
+        "--admin",
+        dest="admin_only",
+        action="store_true",
+        help="Run only the admin UI service in this process",
+    )
     args = parser.parse_args()
     cfg = load_config(args.config)
-    asyncio.run(run_servers(cfg))
+    if args.admin_only:
+        from .admin_server import run_admin_server
+
+        asyncio.run(run_admin_server(cfg))
+    elif args.with_admin:
+        asyncio.run(run_servers(cfg))
+    else:
+        asyncio.run(run_proxy_server(cfg))
 
 
 if __name__ == "__main__":

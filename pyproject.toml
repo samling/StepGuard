@@ -17,9 +17,10 @@ dependencies = [
 
 [project.scripts]
 stepguard = "stepguard.server:main"
+stepguard-admin = "stepguard.admin_server:main"
 
 [tool.setuptools.packages.find]
 include = ["stepguard*"]
 
 [tool.setuptools.package-data]
-stepguard = ["ui/*.html"]
+stepguard = ["ui/*.html", "ui/*.svg", "ui/*.ico"]

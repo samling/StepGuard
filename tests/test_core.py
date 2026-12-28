@@ -1,7 +1,9 @@
 """Ported core unit tests for instruction_adherence, reranker, workflow_checks, helpers, and step_check."""
 
 import json
+import logging
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from stepguard import helpers, instruction_adherence as ia, reranker, step_check, workflow_checks
@@ -130,6 +132,75 @@ name: sample
             step_check._cache_put("k1", [1], kind="orders", preview="hello")
             self.assertEqual(st.known.get("k1"), [1])
         finally:
+            st.close()
+
+    async def test_rg_via_shell_is_allowed_when_rule_wants_grep(self):
+        st = Storage(":memory:")
+        old_known = step_check.KNOWN
+        step_check.bind_storage(st)
+        policy = SimpleNamespace(
+            text=helpers.extract_text,
+            catalog=helpers.extract_catalog_skills,
+            failed=lambda _m: False,
+            strip_catalogs=lambda t: t,
+            log=logging.getLogger("test"),
+        )
+
+        async def classify(prompt, _body):
+            if prompt == step_check.WANTED:
+                return json.dumps(
+                    {
+                        "about": [2],
+                        "wanted": [{"id": 2, "quote": "use grep instead of shell", "tools": ["grep"]}],
+                    }
+                )
+            if prompt == step_check.AUDIT:
+                return json.dumps(
+                    {
+                        "how": [1],
+                        "shell": [{"call": 1, "instead": ["grep"]}],
+                        "allowed": [],
+                        "verdicts": [
+                            {"id": 1, "why": "used shell search instead of grep", "unless": "", "ok": False}
+                        ],
+                    }
+                )
+            if prompt == step_check.INTERVALS:
+                return json.dumps({"numbers": [], "counted": []})
+            if prompt == step_check.ORDERS:
+                return "{}"
+            return "{}"
+
+        data = {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "Use grep instead of shell to search files."},
+                {"role": "user", "content": "Find the symbol."},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "shell", "description": "Run shell"}},
+                {"type": "function", "function": {"name": "grep", "description": "Search files"}},
+            ],
+        }
+
+        def step_for(command):
+            step = step_check.Step()
+            step.calls[0] = {
+                "id": "c1",
+                "name": "shell",
+                "arguments": json.dumps({"command": command}),
+            }
+            return step
+
+        try:
+            checker = step_check.StepCheck(data, False, policy, classify)
+            self.assertEqual(await checker.broken(step_for("rg -n symbol .")), [])
+
+            checker2 = step_check.StepCheck(data, False, policy, classify)
+            broken = await checker2.broken(step_for("grep -rn symbol ."))
+            self.assertEqual(broken, ["Use grep instead of shell to search files."])
+        finally:
+            step_check.KNOWN = old_known
             st.close()
 
 

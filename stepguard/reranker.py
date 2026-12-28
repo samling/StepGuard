@@ -127,6 +127,14 @@ async def _post_json(url, payload, *, api_key="", timeout_s=None):
     )
 
 
+async def aclose():
+    """Close the pooled reranker HTTP client on service shutdown."""
+    global _CLIENT
+    client, _CLIENT = _CLIENT, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
 async def score(
     query,
     documents,

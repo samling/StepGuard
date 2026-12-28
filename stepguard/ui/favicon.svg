@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="StepGuard">
+  <rect width="64" height="64" rx="14" fill="#11111b"/>
+  <path d="M32 7 53 14.5v17.2C53 44.2 44.4 53.6 32 58 19.6 53.6 11 44.2 11 31.7V14.5z" fill="#1e1e2e" stroke="#89b4fa" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M21.5 32.5 28.5 39.5 43 23.5" fill="none" stroke="#a6e3a1" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

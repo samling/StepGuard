@@ -258,6 +258,12 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
 
                 ev1 = await bus_q.get()
                 self.assertEqual(ev1["broken_count"], 1)
+                self.assertEqual(ev1["rule_sources"][RULE][0]["source_type"], "system")
+                usage = {u["source_type"]: u for u in ev1["classifier_sources"]}
+                self.assertEqual(set(usage), {"system", "user", "shared"})
+                self.assertEqual(usage["shared"]["calls"], 1)
+                self.assertEqual(sum(u["calls"] for u in usage.values()), ev1["classifier_calls"])
+                self.assertEqual(self.storage.top_rules()[0]["source_classifier_tokens"], usage["system"]["calls"] * 60)
                 self.assertFalse(ev1["overruled"])
                 self.assertEqual(ev1["hidden_retry_tokens"], 40)
 
@@ -267,6 +273,8 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r2.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
                 ev2 = await bus_q.get()
                 self.assertTrue(ev2["overruled"])
+                self.assertTrue(ev2["rule_sources"][RULE][0]["overruled"])
+                self.assertEqual(self.storage.top_rules()[0]["overruled"], 1)
 
                 # Request 3: same task, bash(cat) is now remembered as overruled -> 1 upstream call, 0 broken
                 before_count = len(main_calls)
@@ -657,6 +665,9 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(tool_names, ["read"])
                 self.assertEqual(attempt, 2)
+                trace = self.storage.list_traces(only_refused=True)[0]
+                source = trace["rule_sources"][trace["broken_lines"][0]][0]
+                self.assertEqual((source["skill"], source["source_path"]), ("demo", "/skills/demo/SKILL.md"))
         finally:
             await mock_http.aclose()
             await upstream.aclose()

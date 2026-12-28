@@ -1,0 +1,67 @@
+name: stepguard
+
+x-stepguard-common: &stepguard-common
+  image: ${STEPGUARD_IMAGE:-stepguard:local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  platform: ${STEPGUARD_PLATFORM:-linux/arm64}
+  network_mode: host
+  restart: unless-stopped
+  mem_limit: 384m
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    - type: bind
+      source: ${STEPGUARD_CONFIG:-./config.yaml}
+      target: /app/config.yaml
+      read_only: true
+      bind:
+        create_host_path: false
+    - stepguard_data:/var/lib/stepguard
+
+services:
+  # Inference proxy on :4010.
+  stepguard:
+    <<: *stepguard-common
+    environment:
+      STEPGUARD_REQUIRED_ROUTE: ${STEPGUARD_REQUIRED_ROUTE:-}
+    command:
+      - "--config"
+      - "/app/config.yaml"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import json, os, sys, urllib.request; routes = json.load(urllib.request.urlopen('http://127.0.0.1:4010/health', timeout=2))['routes']; required = os.getenv('STEPGUARD_REQUIRED_ROUTE'); sys.exit('Missing route: ' + required if required and required not in routes else 0)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Admin UI, JSON API, exports, SSE, and Prometheus metrics on :4011.
+  # Restart independently with: docker compose restart stepguard-admin
+  stepguard-admin:
+    <<: *stepguard-common
+    entrypoint: ["stepguard-admin"]
+    command:
+      - "--config"
+      - "/app/config.yaml"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4011/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  stepguard_data:
+    name: ${STEPGUARD_VOLUME:-${COMPOSE_PROJECT_NAME}_stepguard_data}
+    external: ${STEPGUARD_VOLUME_EXTERNAL:-false}

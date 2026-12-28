@@ -58,8 +58,24 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ui.status_code, 200)
             self.assertIn("StepGuard", ui.text)
             self.assertIn('api("/api/stream")', ui.text)
+            self.assertIn('rel="icon"', ui.text)
+            self.assertIn("favicon.svg", ui.text)
+            self.assertIn("Auto-refresh", ui.text)
+            self.assertIn('id="refresh-interval"', ui.text)
+            self.assertIn('<option value="live">Live</option>', ui.text)
+            self.assertIn('<option value="30">Every 30s</option>', ui.text)
             self.assertNotIn('fetch("/api/', ui.text)
             self.assertNotIn("fetch(`/api/", ui.text)
+
+            # Favicon routes
+            ico = await client.get("/favicon.ico")
+            self.assertEqual(ico.status_code, 200)
+            self.assertEqual(ico.headers["content-type"].split(";")[0], "image/x-icon")
+            self.assertTrue(ico.content.startswith(b"\x00\x00\x01\x00"))
+            svg = await client.get("/favicon.svg")
+            self.assertEqual(svg.status_code, 200)
+            self.assertIn("image/svg+xml", svg.headers["content-type"])
+            self.assertIn("<svg", svg.text)
 
             # Health
             h = await client.get("/health")
@@ -116,6 +132,76 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(prom.status_code, 200)
             self.assertIn("stepguard_refusals_total 1", prom.text)
 
+    async def test_pagination_metadata_and_data_exports(self):
+        for i in range(3):
+            self.storage.record_trace(
+                {
+                    "session_id": f"s{i % 2}",
+                    "session_label": f"Session {i % 2} #{i}",
+                    "route": "spark",
+                    "model": "ds-ultra",
+                    "api": "chat",
+                    "client": "pi",
+                    "step_num": i + 1,
+                    "calls": [["read", '{"path":"a.py"}']],
+                    "broken_lines": ["Use grep instead of shell."] if i == 1 else [],
+                    "check_ms": 10 + i,
+                    "total_ms": 100 + i,
+                }
+            )
+        self.storage.known.set_with_meta("k1", [{"tools": ["read"]}], kind="wanted", preview="Use read.")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://admin") as client:
+            p1 = (await client.get("/api/sessions?window=3600&limit=1&offset=0")).json()
+            self.assertEqual(p1["total"], 2)
+            self.assertEqual(len(p1["sessions"]), 1)
+            self.assertEqual(p1["offset"], 0)
+            self.assertTrue(p1["has_more"])
+            p2 = (await client.get("/api/sessions?window=3600&limit=1&offset=1")).json()
+            self.assertEqual(len(p2["sessions"]), 1)
+            self.assertEqual(p2["offset"], 1)
+            self.assertFalse(p2["has_more"])
+
+            t1 = (await client.get("/api/traces?window=3600&limit=2&offset=0")).json()
+            self.assertEqual(t1["total"], 3)
+            self.assertEqual(len(t1["traces"]), 2)
+            self.assertTrue(t1["has_more"])
+            t2 = (await client.get("/api/traces?window=3600&limit=2&offset=2")).json()
+            self.assertEqual(len(t2["traces"]), 1)
+            self.assertFalse(t2["has_more"])
+
+            traces_csv = await client.get("/api/export/traces?window=3600&format=csv")
+            self.assertEqual(traces_csv.status_code, 200)
+            self.assertTrue(traces_csv.headers["content-type"].startswith("text/csv"))
+            self.assertIn("attachment;", traces_csv.headers["content-disposition"])
+            import csv
+            import io as _io
+
+            rows = list(csv.DictReader(_io.StringIO(traces_csv.text)))
+            self.assertEqual(len(rows), 3)
+            self.assertIn("session_id", rows[0])
+            self.assertIn("broken_lines", rows[0])
+
+            sessions_csv = await client.get("/api/export/sessions.csv?window=3600")
+            self.assertEqual(sessions_csv.status_code, 200)
+            srows = list(csv.DictReader(_io.StringIO(sessions_csv.text)))
+            self.assertEqual(len(srows), 2)
+
+            sessions_json = await client.get("/api/export/sessions?window=3600&format=json")
+            data = sessions_json.json()
+            self.assertEqual(data["dataset"], "sessions")
+            self.assertEqual(len(data["sessions"]), 2)
+
+            alias = await client.get("/api/traces/export?window=3600&format=json")
+            self.assertEqual(alias.json()["dataset"], "traces")
+            self.assertEqual(alias.json()["count"], 3)
+
+            cache_csv = await client.get("/api/export/cache?format=csv")
+            self.assertEqual(cache_csv.status_code, 200)
+            self.assertIn("wanted", cache_csv.text)
+            self.assertEqual((await client.get("/api/export/nope?format=csv")).status_code, 404)
+            self.assertEqual((await client.get("/api/export/traces?format=xml")).status_code, 400)
+
     async def test_live_sse_stream_receives_connected_and_trace_event(self):
         received = []
         disconnect = asyncio.Event()
@@ -159,6 +245,25 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received[1]["type"], "trace")
         self.assertEqual(received[1]["session_id"], "live")
         self.assertEqual(self.storage.bus.subscriber_count, 0)
+
+    async def test_cache_mutations_publish_live_cache_event(self):
+        self.storage.known.set_with_meta("k1", [1], kind="orders", preview="rule")
+        q = self.storage.bus.subscribe()
+        try:
+            removed = self.storage.known.pop("k1")
+            self.assertEqual(removed, [1])
+            event = await asyncio.wait_for(q.get(), timeout=1.0)
+            self.assertEqual(event["type"], "cache")
+            self.assertEqual(event["action"], "delete")
+            self.assertEqual(event["stats"]["size"], 0)
+
+            self.storage.known.set_with_meta("k2", [2], kind="orders", preview="rule2")
+            self.storage.known.clear()
+            cleared = await asyncio.wait_for(q.get(), timeout=1.0)
+            self.assertEqual(cleared["action"], "clear")
+            self.assertEqual(cleared["stats"]["size"], 0)
+        finally:
+            self.storage.bus.unsubscribe(q)
 
 
 if __name__ == "__main__":

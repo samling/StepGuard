@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import asdict
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -18,7 +19,7 @@ from .helpers import (
     extract_text,
     is_tool_error,
 )
-from .storage import Storage
+from .storage import RuleSource, Storage
 from .upstream import UpstreamClient, UpstreamError, UsageAcc, merge_usage_into, to_plain
 from .workflow_policy import WorkflowPolicy, digest
 
@@ -161,6 +162,8 @@ class StepGuardProxy:
 
     async def handle_inference(self, request: Request, *, responses: bool) -> Response:
         t0 = time.monotonic()
+        # The admin UI is a separate service. Pick up its cache invalidations from the shared DB.
+        self.storage.sync_known()
         route_param = request.path_params.get("route")
         route = self.config.resolve_route(route_param)
         if route is None:
@@ -242,15 +245,37 @@ class StepGuardProxy:
             )
 
         records: list[dict] = []
+        shared = RuleSource("shared")
+        usage_by_source = {shared: cls_usage}
+
+        async def classify_step(prompt, body, source=shared):
+            # Accumulate only completed calls. Concurrent requests can finish on
+            # opposite sides of a trace boundary (a step followed by an answer).
+            usage = UsageAcc()
+            try:
+                return await self.upstream.classify(eff, prompt, body, usage_acc=usage)
+            finally:
+                bucket = usage_by_source.setdefault(source, UsageAcc())
+                bucket.calls += usage.calls
+                bucket.prompt_tokens += usage.prompt_tokens
+                bucket.completion_tokens += usage.completion_tokens
+                bucket.cached_tokens += usage.cached_tokens
+
+        def take_usage():
+            rows = [{**asdict(source), **asdict(u)} for source, u in usage_by_source.items() if u.calls]
+            usage_by_source.clear()
+            return rows
 
         def on_record(rec: dict):
+            rec["classifier_sources"] = take_usage()
             records.append(rec)
 
         checker = step_check.StepCheck(
             data,
             responses,
             self.policy,
-            classify,
+            classify_step,
+            classify_source=classify_step,
             on_record=on_record,
             hold_max_chars=eff.hold_max_chars,
             concurrency=eff.concurrency,
@@ -289,6 +314,7 @@ class StepGuardProxy:
             main_c = kept_u.completion_tokens
             hidden = discarded_u.completion_tokens
             if records:
+                records[-1]["classifier_sources"].extend(take_usage())
                 for idx, rec in enumerate(records):
                     is_last = idx == len(records) - 1
                     is_ans = rec.get("answer") is not None
@@ -308,6 +334,7 @@ class StepGuardProxy:
                             "answer_preview": rec.get("answer"),
                             "broken_count": len(rec.get("lines") or []),
                             "broken_lines": rec.get("lines") or [],
+                            "rule_sources": rec.get("rule_sources") or {},
                             "why": rec.get("why") or [],
                             "reasons": rec.get("reasons") or {},
                             "second_calls": rec.get("second"),
@@ -315,10 +342,7 @@ class StepGuardProxy:
                             "overruled": bool(rec.get("overruled")),
                             "check_ms": int(round((rec.get("seconds") or 0) * 1000)),
                             "total_ms": total_ms if is_last else 0,
-                            "classifier_calls": cls_usage.calls if is_last else 0,
-                            "classifier_prompt_tokens": cls_usage.prompt_tokens if is_last else 0,
-                            "classifier_completion_tokens": cls_usage.completion_tokens if is_last else 0,
-                            "classifier_cached_tokens": cls_usage.cached_tokens if is_last else 0,
+                            "classifier_sources": rec["classifier_sources"],
                             "main_prompt_tokens": main_p if is_last else 0,
                             "main_completion_tokens": main_c if is_last else 0,
                             "hidden_retry_tokens": hidden if is_last else 0,
@@ -343,10 +367,7 @@ class StepGuardProxy:
                         "kind": "answer",
                         "answer_preview": answer_preview,
                         "total_ms": total_ms,
-                        "classifier_calls": cls_usage.calls,
-                        "classifier_prompt_tokens": cls_usage.prompt_tokens,
-                        "classifier_completion_tokens": cls_usage.completion_tokens,
-                        "classifier_cached_tokens": cls_usage.cached_tokens,
+                        "classifier_sources": take_usage(),
                         "main_prompt_tokens": main_p,
                         "main_completion_tokens": main_c,
                         "hidden_retry_tokens": hidden,

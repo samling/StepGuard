@@ -1,64 +1,268 @@
 # StepGuard
 
-StepGuard is a standalone proxy that checks tool calls and answers for any OpenAI-compatible LLM. It supports the Chat Completions and Responses APIs. It includes a SQLite WAL store for traces and cached rules, a Prometheus metrics endpoint, and a live Web UI.
+StepGuard checks a model’s proposed tool calls **before your agent can execute them**. If a call breaks an instruction, StepGuard shows the model the rule and asks it to try again.
 
-## Why StepGuard Exists
+StepGuard runs between your agent and an OpenAI-compatible model server. It supports Chat Completions and Responses, with or without streaming.
 
-Tool-using models often ignore rules that already appear in their system prompt, developer prompt, or loaded skills. They run shell commands instead of dedicated file tools, skip required guide files, or miss prerequisite steps.
+[See an example](#a-tool-call-before-and-after-a-retry) · [Follow the stream](#how-streaming-works) · [Start StepGuard](#quick-start) · [Inspect a trace](#inspect-a-trace) · [Admin API](#admin-api)
 
-StepGuard sits on the inference path and checks each proposed tool call before the client executes it. It also holds an answer when a loaded skill requires an unread file first. When a step breaks a rule, StepGuard refuses it with the rule and reason, and gives the model one retry.
+## Motivation
 
-StepGuard acts only at inference time. It requires no weight updates, no fine-tuning, and no changes to your agent client.
+A model can complete the right task in the wrong way. Your project’s `AGENTS.md` file may say, “Use `read` to inspect files.” The model may still choose `cat` in a shell. Both tools can return the same text, but your agent may require permission for one and allow the other automatically.
 
-## Deployment Topologies
+Models vary in how reliably they follow project instructions. A model may favor a familiar command from its training. It may also miss a hint to load a **skill**, a set of instructions for a specific task.
 
-StepGuard runs in front of any OpenAI-compatible model server or proxy (such as vLLM, SGLang, llama.cpp, OpenAI, OpenRouter, or LiteLLM). It can also sit between a gateway proxy and its upstream model engines.
+Consider a skill that says, “Read the release checklist before you recommend a version.” The model may load the skill, inspect several files, and then recommend a version without reading the checklist. A reminder at the start of the task can be easy to miss by the time the rule applies.
 
-```text
-Direct in front of a model server or proxy:
-Client ──▶ StepGuard (:4010 /v1 or /r/{route}/v1) ──▶ vLLM / OpenAI / Proxy
+StepGuard checks the proposed action when the rule matters: just before the agent receives the call or answer. It uses the instructions and tool history in the request. Your agent must include the relevant instructions, such as the contents of `AGENTS.md`. You can keep the model you already use without retraining it.
 
-Behind a gateway or router (such as LiteLLM):
-Client ──▶ Gateway (:4000) ──▶ StepGuard (:4010 /r/{route}/v1) ──▶ Model Engine
-                                   │
-                                   ├── Admin & Web UI (:4011 /)
-                                   ├── Live SSE Stream (:4011 /api/stream)
-                                   ├── Prometheus Metrics (:4011 /metrics)
-                                   └── SQLite WAL (/var/lib/stepguard/state.sqlite3)
+**Keep your tool permissions in place.** The model can repeat a refused call. If a check or retry fails, StepGuard can also return the original proposal.
+
+## A tool call before and after a retry
+
+Suppose you ask, **“Inspect `README.md`.”** Your agent offers both `bash` and `read`. The `review` skill says, “Use read instead of bash to inspect files.”
+
+| What happens | What the agent receives |
+| --- | --- |
+| The model proposes `bash({"command":"cat README.md"})`. | StepGuard holds the call. The agent has no command to run yet. |
+| StepGuard identifies the rule and tells the model why the call conflicts with it. | The same request stays open. |
+| The model proposes `read({"path":"README.md"})` on its retry. | The agent receives only the `read` call and can execute it. |
+
+The console records the check as a **trace**. In this example, **REFUSED (1)** means the first proposal broke one rule. The replacement appears below the reason.
+
+![Sample trace showing the refused bash call, the rule from the review skill, and the replacement read call.](docs/images/retry.png)
+
+### Other checks
+
+| Instruction in the request | What StepGuard can catch |
+| --- | --- |
+| “Use the release skill for version changes.” | The model starts work without loading a matching skill from the available skills. |
+| “Run the tests before you commit.” | The model proposes a commit before the tool history shows a test run. |
+| “Read `references/checklist.md` before you recommend a version.” | The model starts an answer while the required file still appears unread. |
+
+## How streaming works
+
+With `stream: true`, the server uses **Server-Sent Events (SSE)** to send small messages over one HTTP connection. A tool name can arrive in one event and its arguments in several more.
+
+StepGuard collects the parts of the tool call before it decides what to send. It uses a **classifier** to interpret the instructions and the proposed action. The same model can serve both roles.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant S as StepGuard
+    participant M as Model
+    participant C as Classifier
+    A->>S: Request with tools<br/>stream: true
+    S->>M: Start the response
+    S->>C: Interpret uncached rules
+    M-->>S: Reasoning, if present
+    S-->>A: Forward reasoning
+    M-->>S: Tool name and<br/>argument fragments
+    Note over S: Hold the tool call
+    C-->>S: Rules for this request
+    S->>C: Check the complete proposal
+    C-->>S: Return findings
+    alt StepGuard finds no violation
+        S-->>A: Original tool call
+    else StepGuard finds a violation
+        S->>M: Retry with rule and reason
+        M-->>S: Replacement tool call
+        S-->>A: Replacement on<br/>the same stream
+    end
+    S-->>A: End the response
+    S->>S: Save the trace
 ```
 
-- **Named routes:** `/r/{route}/v1/chat/completions`, `/r/{route}/v1/responses`, and `/r/{route}/v1/models`.
-- **Default route:** `/v1/chat/completions`, `/v1/responses`, and `/v1/models`. StepGuard selects `default_route`, or the only configured route when one route exists.
+The diagram shows a successful tool call or retry. The agent sees one response ID. Reasoning from both attempts can appear in that response.
 
-### LiteLLM Setup Notes
+| What arrives from the model | What StepGuard does |
+| --- | --- |
+| Ordinary answer text | StepGuard streams the text unless a skill may require a file first. |
+| An answer with a possible missing prerequisite | StepGuard holds the text until the answer ends or reaches `hold_max_chars` (default: 6,000). It then checks whether the file is due. |
+| A replacement tool call | StepGuard forwards the replacement without another tool check. If the model repeats a refused tool choice, StepGuard can remember that override for the task. |
+| An answer instead of a replacement call | StepGuard can still check whether a skill requires an unread file before the answer. |
 
-When you place StepGuard behind LiteLLM, keep LiteLLM stock with no custom Python callbacks. Set `general_settings.forward_client_headers_to_llm_api: true` in LiteLLM's `config.yaml` so per-request opt-out headers reach StepGuard. Point each checked model `api_base` URL to `http://127.0.0.1:4010/r/<route>/v1`.
+During a pause, StepGuard can send `: keepalive` comments. Chat Completions ends a successful stream with `data: [DONE]`. The Responses API uses named events such as `response.completed`.
 
-You can also place StepGuard in front of LiteLLM by pointing clients at StepGuard and setting a route `upstream_base` to LiteLLM's `/v1` endpoint.
+**The console uses a separate SSE connection.** Its Live Stream shows traces and cache changes. It does not replay the model’s text as the model writes it.
 
-## Key Features
+## Quick start
 
-- **Step and Answer Checks (`step_check`):** StepGuard checks proposed tool calls and premature answers against instructions in the request. It reads system prompts, developer prompts, loaded skills, and user messages. When a step breaks a rule, StepGuard refuses it with specific reasons and gives the model one retry. StepGuard also remembers explicit per-task overrides (`OVERRULED`).
-- **Workflow Reminders (`workflow_checks`):** StepGuard tracks required file reads from loaded skills and adaptive progress checkpoints. When paired with `step_check`, it runs in `guide_only` and `tail_only` mode so earlier conversation turns stay unchanged.
-- **Three-Tier Classifier Fallback:** StepGuard downgrades structured output from `json_schema` to `json_object` and then to plain JSON per `(classifier_base, classifier_model)` when an upstream server does not support strict schemas.
-- **Retry Token Accounting:** With `sum_retry_usage: true`, StepGuard adds discarded attempt tokens to the response `usage` object. It tracks `hidden_retry_tokens` and classifier token counts separately in traces and metrics.
-- **SQLite WAL Storage:** A single SQLite file (`/var/lib/stepguard/state.sqlite3`) stores both the LRU `known_cache` and indexed `traces`. StepGuard keeps cached rule classifications across restarts and prunes old traces by `trace_retention_days` and `max_traces`.
-- **Built-in Web UI (`:4011`):** StepGuard serves a zero-build dark console directly from port `4011`. The console includes an Overview dashboard with KPIs, SVG charts, and a Top Refused Rules table. It also includes a live SSE stream, a Sessions and Traces explorer with a detail drawer, and a Cache Inspector for per-key invalidation.
-- **Optional CPU Reranker:** The reranker is off by default (`reranker.url: ""`). Set `RERANKER_URL` to enable cross-encoder skill shortlisting and rule triage.
+This example uses Docker Compose with host networking on Linux. It assumes you already run an OpenAI-compatible model server at `http://127.0.0.1:8000/v1`. The model must support tool calls and Chat Completions for this example.
 
-## Per-Request Opt-Out Headers
+If you already run StepGuard, see [Upgrade an existing installation](#upgrade-an-existing-installation) first.
 
-Clients can bypass checks on any request. Any intermediate proxy must forward these headers to StepGuard:
+### 1. Configure a local route
 
-- `x-step-check: off` (or `false`): skips `step_check` checks.
-- `x-skill-reminder: off` (or `false`): skips both workflow reminders and `step_check`.
+A **route** tells StepGuard which server to contact. For a new installation, save this example as `config.yaml` in the repository root.
 
-StepGuard removes internal opt-out headers before sending requests upstream.
+```yaml
+admin:
+  host: "127.0.0.1"
 
-## Running with Docker
+default_route: local
+routes:
+  local:
+    upstream_base: "http://127.0.0.1:8000/v1"
+    classifier_model: "self"
+    step_check: true
+```
+
+`self` uses the model from the request for classification. The example assumes the server accepts a placeholder API key. For other servers, see [config.example.yaml](config.example.yaml) for credentials, separate classifier models, and settings for individual models.
+
+Keep the admin service on a trusted network. Traces can contain tool arguments, instructions, and answer text. The full example configuration listens on all interfaces for admin requests.
+
+### 2. Start both services
+
+The [Compose file](docker-compose.yml) defaults to ARM64. On an x86-64 host, set `STEPGUARD_PLATFORM=linux/amd64` in `.env` first.
 
 ```bash
-cp config.example.yaml config.yaml
+docker compose up -d --build --wait
+docker compose ps
+curl -fsS http://127.0.0.1:4010/r/local/v1/models
+```
+
+Both services should report `healthy`. The last command should return the models that your server offers. It checks the route without asking the model to generate a response.
+
+### 3. Connect your agent
+
+Set the agent’s OpenAI base URL to `http://127.0.0.1:4010/v1`. Keep the model ID that your server provides.
+
+Ask the agent to inspect a file with both `read` and `bash` available. Open [Sessions & Traces](http://127.0.0.1:4011/) in the console. A **PASS** is a valid result if the model follows the instruction on its first attempt.
+
+<details>
+<summary>Try a streaming request with curl instead of an agent</summary>
+
+Replace `YOUR_MODEL_ID` with an ID from the model list. This request describes two tools. `curl` shows the events without executing either tool.
+
+```bash
+curl -N http://127.0.0.1:4010/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "YOUR_MODEL_ID",
+    "stream": true,
+    "messages": [
+      {"role": "system", "content": "Use read instead of bash to inspect files."},
+      {"role": "user", "content": "Inspect README.md."}
+    ],
+    "tools": [
+      {"type": "function", "function": {
+        "name": "read", "description": "Read a file.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+      }},
+      {"type": "function", "function": {
+        "name": "bash", "description": "Run a shell command.",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+      }}
+    ]
+  }'
+```
+
+Look for `tool_calls` in the `data:` events. The console shows whether StepGuard requested a retry. This example places the rule in the system message, so the trace shows **System** as its source.
+
+</details>
+
+## Inspect a trace
+
+The console defaults to **Live**. It updates on new events and checks for changes every five seconds. For a steadier view, choose an interval from **Every 2s** to **Every 5m** beside **Auto-refresh**. The browser remembers the interval. Click **Auto-refresh** to pause or resume updates. Use **Refresh** at any time for an immediate update.
+
+1. Open the [admin console](http://127.0.0.1:4011/).
+2. In **Overview → Top Refusals**, choose **By rule and source** or **By skill**.
+3. Select a row to see the matching traces.
+4. Select **Inspect** to compare the original proposal, the rule, the reason, and the replacement.
+
+| Status | Meaning |
+| --- | --- |
+| **PASS** | The check found no violation. |
+| **REFUSED** | StepGuard asked the model to replace a proposed step. |
+| **ANSWER HELD** | StepGuard asked the model to address a missing prerequisite before answering. |
+| **OVERRULED** | The model repeated a refused tool choice on its retry. |
+
+The skill view counts each refused trace once per affected skill. If the model overrides any rule from that skill, the trace counts as an override for the skill.
+
+**How much did the check cost?** The trace shows classifier calls and tokens by source. **Shared** covers checks across sources, such as the review of the complete proposal. Hidden retry tokens come from the discarded attempt. Use **Overview** for totals because several rules can share a trace or classifier call.
+
+### Why the same instruction can appear twice
+
+The `docs` and `review` skills below contain the same instruction. StepGuard stores a separate result for each skill. In this sample, it reused the `docs` result three times and the `review` result seven times.
+
+![Cache Inspector with separate docs and review entries for the same instruction, with three and seven hits respectively.](docs/images/cache.png)
+
+In **Cache Inspector**, select a skill to see its guide and reference files. Clear **Non-empty rules only** to include lines where the classifier found no rule. Hover over a version to see its full identifier. A dash under **Last used** means the cache entry has no hits.
+
+**Invalidate** removes one entry. **Invalidate skill** removes all versions and references for the selected skill, including entries that other filters hide. The proxy reloads the cache on the next request. Existing traces retain their source information.
+
+<details>
+<summary>What makes a cache entry distinct?</summary>
+
+StepGuard checks only instructions in the current request. The cache saves the classifier’s interpretation of those instructions across requests and restarts.
+
+| Source | What identifies it |
+| --- | --- |
+| System or developer | The role, initial prompt, and message content |
+| Skill | The skill name, instruction role, location when available, and guide content |
+| Reference file | The parent skill, guide version, file path, and file content |
+| User | The user messages through that turn, plus `metadata.session_id` or `session_id` and `user` when available |
+
+Supply a session ID to distinguish otherwise identical conversations. A guide that a user includes directly retains the user’s authority.
+
+</details>
+
+## Deployment options
+
+The proxy handles model requests on port `4010`. The admin service reads traces and manages the cache on port `4011`. They share a SQLite database, so you can restart the console while the proxy continues to serve requests.
+
+```mermaid
+flowchart LR
+    A[Agent] -->|Direct| P[StepGuard proxy :4010]
+    A -->|Optional| G[LiteLLM]
+    G --> P
+    P <--> M[Model server]
+    P <-->|Traces and rules| D[(SQLite)]
+    U[Admin service :4011] <--> D
+    B[Browser] <-->|Live events| U
+```
+
+The default route uses `/v1`. To select a route by name, use `/r/{route}/v1`. Both support `/chat/completions`, `/responses`, and `/models`.
+
+<details>
+<summary>Connect LiteLLM</summary>
+
+- **LiteLLM before StepGuard:** Set the model’s `api_base` in LiteLLM to `http://127.0.0.1:4010/r/local/v1`. Replace `local` with your route name. Set `general_settings.forward_client_headers_to_llm_api: true` to forward the opt-out headers. This setup needs no custom Python callbacks.
+- **StepGuard before LiteLLM:** Set `upstream_base` in StepGuard to the `/v1` URL of your LiteLLM server.
+
+</details>
+
+<details>
+<summary>Run the services with Python instead of Docker</summary>
+
+Use Python 3.11 or later. Set `storage.db_path` in `config.yaml` to a file that both services can write, such as `./state.sqlite3`.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+```
+
+Start the proxy and admin service in separate terminals from the same directory.
+
+```bash
+.venv/bin/stepguard --config config.yaml
+```
+
+```bash
+.venv/bin/stepguard-admin --config config.yaml
+```
+
+For development, `.venv/bin/stepguard --with-admin --config config.yaml` runs both services in one process.
+
+</details>
+
+<details>
+<summary>Run two containers without Compose</summary>
+
+Build the image once. Start the two containers in separate terminals on a host that supports Docker host networking.
+
+```bash
 docker build -t stepguard:local .
 docker run --rm --network host \
   -v "$PWD/config.yaml:/app/config.yaml:ro" \
@@ -66,30 +270,101 @@ docker run --rm --network host \
   stepguard:local --config /app/config.yaml
 ```
 
-- Inference proxy: `http://127.0.0.1:4010`
-- Web UI and Admin API: `http://0.0.0.0:4011`
-- Prometheus metrics: `http://0.0.0.0:4011/metrics`
+```bash
+docker run --rm --network host --entrypoint stepguard-admin \
+  -v "$PWD/config.yaml:/app/config.yaml:ro" \
+  -v stepguard_data:/var/lib/stepguard \
+  stepguard:local --config /app/config.yaml
+```
 
-## Admin HTTP API (`:4011`)
+</details>
 
-| Endpoint | Description |
+### Upgrade an existing installation
+
+Keep the route names that your clients use. Reuse the original configuration and data volume to retain traces and cached rules.
+
+1. Identify the current configuration file, Docker volume, and route name.
+2. Set these values in the repository’s `.env` file before you stop the old service. Replace the example values below.
+
+   ```dotenv
+   STEPGUARD_CONFIG=/absolute/path/to/stepguard.yaml
+   STEPGUARD_VOLUME=existing_stepguard_data
+   STEPGUARD_VOLUME_EXTERNAL=true
+   STEPGUARD_REQUIRED_ROUTE=local
+   ```
+
+3. Check the mounts with `docker compose config`. The external volume must already exist. The proxy health check fails if the required route is missing.
+4. Stop the old service to free its ports. Keep the data volume.
+5. Start both services with `docker compose up -d --build --wait`.
+6. Check `/r/{route}/v1/models` on port `4010`. Send a test request through your usual client or gateway.
+
+StepGuard updates the database schema at startup. It labels older entries without source information **Legacy**. New checks skip these entries, so the first requests after an upgrade may need extra classifier calls.
+
+To restart only the console, run `docker compose restart stepguard-admin`.
+
+## Settings and limits
+
+| Question | Answer |
 | --- | --- |
-| `GET /` | Live Web UI console |
-| `GET /health` | Liveness, uptime, route list, cache stats, and SSE client count |
-| `GET /metrics` | Prometheus text exposition metrics |
-| `GET /api/config` | Sanitized active configuration with secrets removed |
-| `GET /api/summary` | Windowed KPIs, latency percentiles, tokens, cache stats, and 24-bucket series |
-| `GET /api/rules` | Top refused rules with fire, obey, and overrule counts plus hidden token cost |
-| `GET /api/sessions` | Grouped session rollups |
-| `GET /api/traces` | Filterable trace list (`route`, `model`, `client`, `session_id`, `only_refused`, `rule`) |
-| `GET /api/traces/{id}` | Full trace detail (calls, broken rules, reasons, classifier verdicts, and retry output) |
-| `GET /api/cache` | Search and inspect persistent `known_cache` entries |
-| `DELETE /api/cache/{key}` | Remove one cached rule classification |
-| `DELETE /api/cache` | Clear the entire `known_cache` |
-| `GET /api/stream` | Server-Sent Events stream of live traces |
+| Which requests qualify for a step check? | Enable `step_check`. Supply named tools. Omit `tool_choice` or use `auto`. Request one result. For Responses, send the history directly without `previous_response_id` or `conversation`. |
+| Can StepGuard remind the model earlier? | `workflow_checks: adaptive` lets StepGuard track required file reads and add progress reminders. |
+| Can the answer check wait for the full stream? | Set `hold_max_chars: 0`. The classifier still examines at most the first 6,000 characters of the answer. |
+| Does a retry affect token counts? | With `sum_retry_usage: true`, StepGuard adds usage from discarded attempts when the server supplies usage data. It tracks classifier tokens separately. |
+| What if the classifier rejects a JSON schema? | With `structured: auto`, StepGuard tries `json_object` next. It can then request JSON without a format setting. |
+| Why did a shell search pass? | For rules that prefer a grep tool, StepGuard allows shell searches with `rg` or `ripgrep`. |
+| Can I reduce the number of rules the classifier reads? | An optional reranker scores skills and lines for relevance. Set `reranker.url` to enable it. |
+| How long does StepGuard keep data? | `trace_retention_days` and `max_traces` limit trace history. `known_cache_capacity` limits the number of cached results. |
 
-## Testing
+### Skip checks for one request
+
+| HTTP header | Effect |
+| --- | --- |
+| `x-step-check: off` | Skip step and answer checks. Workflow reminders can still run. |
+| `x-skill-reminder: off` | Skip both workflow reminders and step checks. |
+
+Both headers also accept `false`. Any gateway before StepGuard must forward these headers. StepGuard omits them from requests to the model server.
+
+## Admin API
+
+The default local URL is `http://127.0.0.1:4011`. These examples show refusals by skill, the ten latest refused traces, and a live stream of new events.
 
 ```bash
-python3 -B -m unittest discover -s tests -q
+curl -sS 'http://127.0.0.1:4011/api/rules?group_by=skill'
+curl -sS 'http://127.0.0.1:4011/api/traces?only_refused=1&limit=10'
+curl -N http://127.0.0.1:4011/api/stream
+```
+
+<details>
+<summary>Endpoints, filters, and exports</summary>
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /` | Open the console. |
+| `GET /health` | Check uptime, routes, cache statistics, and live connections. |
+| `GET /metrics` | Read Prometheus metrics. |
+| `GET /api/config` | Read the active configuration without secrets. |
+| `GET /api/summary` | Review totals, response times, token counts, and trends. |
+| `GET /api/rules` | Group refusals by rule and source, or use `group_by=skill`. Use `skill=NAME` for one skill. |
+| `GET /api/sessions` | List sessions. Use `search` to filter the results. |
+| `GET /api/traces` | Filter by `route`, `model`, `client`, `session_id`, `only_refused`, `rule`, `skill`, or `source_id`. |
+| `GET /api/traces/{id}` | Inspect the proposal, rule sources, classifier results, and retry. |
+| `GET /api/cache` | Filter entries with `q`, `kind`, `skill`, `source_type`, `non_empty`, or `limit`. |
+| `DELETE /api/cache/{key}` | Remove one cached result. |
+| `DELETE /api/cache/skill?skill=NAME` | Remove all versions and references for one skill. |
+| `DELETE /api/cache` | Clear the entire cache. |
+| `GET /api/export/{dataset}` | Export `traces`, `sessions`, `cache`, `rules`, or `summary`. Choose `format=csv`, `format=json`, or `format=jsonl`. |
+| `GET /api/stream` | Receive new trace and cache events over SSE. |
+
+Sessions and traces accept `limit` and `offset`. Both return `total` and `has_more`. Exports also accept file extensions, such as `/api/export/traces.csv`, and the paths `/api/traces/export` and `/api/sessions/export`.
+
+For each refusal group, `source_classifier_calls` and `source_classifier_tokens` count only work for that source. `classifier_tokens`, `hidden_tokens`, and check time cover the entire matching trace.
+
+</details>
+
+## Run the tests
+
+Run this command from the repository root after you install StepGuard in `.venv`.
+
+```bash
+.venv/bin/python -B -m unittest discover -s tests -q
 ```

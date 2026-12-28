@@ -287,5 +287,34 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             st.close()
 
 
+    def test_shared_sqlite_cross_process_events_and_cache_revision(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state.sqlite3")
+            proxy = Storage(path)
+            admin = Storage(path)
+            try:
+                tid = proxy.record_trace(
+                    {"session_id": "shared", "session_label": "Shared #1", "route": "spark", "model": "m"}
+                )
+                events = admin.poll_events(0)
+                self.assertTrue(any(e.get("type") == "trace" and e.get("id") == tid for e in events))
+                self.assertGreaterEqual(admin.latest_event_id(), 1)
+
+                proxy.known.set_with_meta("k1", ["v"], kind="orders", preview="rule")
+                self.assertEqual(admin.known.stats()["size"], 1)
+                self.assertEqual(admin.known.search()[0]["key"], "k1")
+
+                self.assertEqual(admin.known.pop("k1"), ["v"])
+                self.assertTrue(proxy.sync_known())
+                self.assertNotIn("k1", proxy.known)
+                self.assertEqual(proxy.known.stats()["size"], 0)
+            finally:
+                proxy.close()
+                admin.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>StepGuard — Live Metrics &amp; Trace Console</title>
+<link rel="icon" id="favicon-link" type="image/svg+xml" href="favicon.svg" />
+<link rel="alternate icon" href="favicon.ico" />
 <style>
   :root {
     --bg: #11111b;
@@ -48,6 +50,7 @@
   nav button:hover { background: var(--surface0); color: var(--text); }
   nav button.active { background: var(--surface1); color: var(--blue); border-color: var(--surface2); }
   .controls { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .refresh-controls { display: inline-flex; align-items: center; gap: 5px; }
   .pills { display: inline-flex; background: var(--surface0); border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
   .pills button {
     background: transparent; color: var(--subtext); border: 0; padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 500;
@@ -63,6 +66,7 @@
     border-radius: 7px; padding: 5px 10px; font-size: 12.5px; cursor: pointer; font-weight: 500;
   }
   .btn:hover { background: var(--surface2); }
+  .btn.active { background: var(--blue); color: #11111b; border-color: var(--blue); font-weight: 700; }
   .btn.danger { color: var(--red); border-color: rgba(243,139,168,0.35); }
   .btn.danger:hover { background: rgba(243,139,168,0.14); }
   main { max-width: 1480px; margin: 0 auto; padding: 18px 20px 48px; }
@@ -138,6 +142,15 @@
   .rule-hit .why { color: var(--yellow); font-size: 12px; margin-top: 3px; }
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
   .empty { color: var(--muted); padding: 28px; text-align: center; font-size: 13px; }
+  .pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--subtext); font-variant-numeric: tabular-nums; }
+  .pager .btn[disabled] { opacity: 0.4; cursor: default; }
+  .source { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 4px; font-size: 12px; }
+  .source .path { flex-basis: 100%; max-width: 300px; overflow-wrap: anywhere; color: var(--subtext); }
+  .source .version { color: var(--teal); font-size: 11px; }
+  .source .badge { text-transform: capitalize; }
+  #cache-skill { max-width: 230px; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .export-group { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 
   .drawer-backdrop {
     position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 40; display: none; justify-content: flex-end;
@@ -179,13 +192,37 @@
     <select id="f-route"><option value="">All routes</option></select>
     <select id="f-model"><option value="">All models</option></select>
     <select id="f-client"><option value="">All clients</option></select>
-    <button class="btn" id="btn-refresh">Refresh</button>
+    <span id="last-updated" style="font-size:11.5px;color:var(--subtext);font-variant-numeric:tabular-nums"></span>
+    <div class="refresh-controls">
+      <button class="btn active" id="btn-auto-refresh" title="Pause or resume automatic updates" aria-pressed="true">Auto-refresh: on</button>
+      <select id="refresh-interval" aria-label="Auto-refresh interval" title="Live updates on events and every 5 seconds. Fixed intervals update only on the timer.">
+        <option value="live">Live</option>
+        <option value="2">Every 2s</option>
+        <option value="5">Every 5s</option>
+        <option value="10">Every 10s</option>
+        <option value="15">Every 15s</option>
+        <option value="30">Every 30s</option>
+        <option value="60">Every 1m</option>
+        <option value="300">Every 5m</option>
+      </select>
+      <button class="btn" id="btn-refresh">Refresh</button>
+    </div>
   </div>
 </header>
 
 <main>
   <!-- OVERVIEW TAB -->
   <section id="tab-overview" class="tab active">
+    <div class="toolbar">
+      <div class="export-group">
+        <select id="overview-export-fmt">
+          <option value="csv">CSV</option>
+          <option value="json">JSON</option>
+        </select>
+        <button class="btn" id="export-summary">Export summary</button>
+        <button class="btn" id="export-rules">Export refused rules</button>
+      </div>
+    </div>
     <div class="kpis" id="kpi-grid"></div>
     <div class="charts">
       <div class="card">
@@ -198,7 +235,13 @@
       </div>
     </div>
     <div class="card">
-      <h3>Top Refused Rules <span class="hint">click a rule to inspect its traces</span></h3>
+      <h3>Top Refusals
+        <span class="hint">Click a row for traces. Classifier usage excludes shared checks.</span>
+        <select id="rules-group" aria-label="Group refusals by">
+          <option value="rule">By rule and source</option>
+          <option value="skill">By skill</option>
+        </select>
+      </h3>
       <div id="rules-wrap"></div>
     </div>
   </section>
@@ -211,6 +254,12 @@
         <label style="font-size:12px;color:var(--subtext);display:flex;align-items:center;gap:5px;margin-left:10px">
           <input type="checkbox" id="live-refused-only" /> Refused only
         </label>
+        <span style="font-size:12px;color:var(--subtext);margin-left:10px">Rows per page</span>
+        <select id="live-page-size">
+          <option value="25">25</option>
+          <option value="50" selected>50</option>
+          <option value="100">100</option>
+        </select>
         <button class="btn" id="live-clear" style="margin-left:auto">Clear feed</button>
       </div>
       <div style="overflow-x:auto">
@@ -224,6 +273,7 @@
           <tbody id="live-tbody"><tr><td colspan="9" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
+      <div class="pager" id="live-pager"></div>
     </div>
   </section>
 
@@ -232,19 +282,31 @@
     <div class="toolbar">
       <input type="search" id="sess-search" placeholder="Search sessions, prompts, models…" style="min-width:260px" />
       <input type="search" id="rule-filter" placeholder="Filter traces by rule text…" style="min-width:260px" />
+      <input type="search" id="trace-skill" aria-label="Filter refusals by skill" placeholder="Exact skill name…" />
+      <button class="btn" id="trace-source" hidden></button>
       <label style="font-size:12.5px;color:var(--subtext);display:flex;align-items:center;gap:5px">
         <input type="checkbox" id="only-refused" /> Refused only
       </label>
       <button class="btn" id="btn-clear-session" style="display:none">Show all traces</button>
+      <div class="export-group">
+        <select id="export-format">
+          <option value="csv">CSV</option>
+          <option value="json">JSON</option>
+        </select>
+        <button class="btn" id="export-sessions">Export sessions</button>
+        <button class="btn" id="export-traces">Export traces</button>
+      </div>
     </div>
     <div class="split">
       <div class="card" style="padding:12px">
         <h3>Sessions <span class="hint" id="sess-count">0</span></h3>
         <div class="sess-list" id="sess-list"></div>
+        <div class="pager" id="sess-pager"></div>
       </div>
       <div class="card" style="padding:14px">
         <h3 id="trace-heading">Recent Traces <span class="hint" id="trace-count"></span></h3>
         <div id="trace-list"></div>
+        <div class="pager" id="trace-pager"></div>
       </div>
     </div>
   </section>
@@ -253,7 +315,17 @@
   <section id="tab-cache" class="tab">
     <div class="card">
       <div class="toolbar">
-        <input type="search" id="cache-q" placeholder="Search cached rule text or value…" style="min-width:280px" />
+        <input type="search" id="cache-q" placeholder="Search rules, values, skills or paths…" style="min-width:250px" />
+        <select id="cache-source" aria-label="Source type">
+          <option value="">All sources</option>
+          <option value="system">System</option>
+          <option value="developer">Developer</option>
+          <option value="user">User</option>
+          <option value="skill">Skill</option>
+          <option value="reference">Reference</option>
+          <option value="legacy">Legacy</option>
+        </select>
+        <select id="cache-skill" aria-label="Skill"><option value="">All skills</option></select>
         <select id="cache-kind">
           <option value="">All kinds</option>
           <option value="orders">orders</option>
@@ -265,9 +337,18 @@
         <label style="font-size:12.5px;color:var(--subtext);display:flex;align-items:center;gap:5px">
           <input type="checkbox" id="cache-nonempty" checked /> Non-empty rules only
         </label>
-        <span id="cache-summary" style="font-size:12px;color:var(--subtext);margin-left:auto"></span>
+      </div>
+      <div class="toolbar">
+        <span id="cache-summary" style="font-size:12px;color:var(--subtext);margin-right:auto"></span>
+        <select id="cache-export-fmt">
+          <option value="csv">CSV</option>
+          <option value="json">JSON</option>
+        </select>
+        <button class="btn" id="btn-cache-export">Export cache</button>
+        <button class="btn danger" id="btn-skill-clear" disabled>Invalidate skill</button>
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
+      <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
       <div id="cache-table-wrap"></div>
     </div>
   </section>
@@ -293,8 +374,18 @@ const state = {
   client: "",
   session_id: "",
   rule_query: "",
+  source_id: "",
   only_refused: false,
   liveEvents: [],
+  liveClearedAt: 0,
+  live_page: 0,
+  live_page_size: 50,
+  session_offset: 0,
+  session_limit: 25,
+  trace_offset: 0,
+  trace_limit: 25,
+  auto_refresh: true,
+  sseConnected: null,
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -314,6 +405,35 @@ function qs(extra = {}) {
     if (v !== "" && v !== null && v !== undefined && v !== false) p.set(k, String(v));
   }
   return p.toString();
+}
+
+function renderPager(elId, offset, limit, total, onPage) {
+  const el = document.getElementById(elId);
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(pages, Math.floor(offset / limit) + 1);
+  const start = total ? offset + 1 : 0;
+  const end = Math.min(total, offset + limit);
+  el.innerHTML = `
+    <span>${start}–${end} of ${fmtNum(total)}</span>
+    <div style="display:flex;gap:6px;align-items:center">
+      <button class="btn" data-dir="-1" ${page <= 1 ? "disabled" : ""}>Prev</button>
+      <span>Page ${page} / ${pages}</span>
+      <button class="btn" data-dir="1" ${page >= pages ? "disabled" : ""}>Next</button>
+    </div>`;
+  el.querySelectorAll("button[data-dir]").forEach((btn) => {
+    btn.addEventListener("click", () => onPage((page - 1 + Number(btn.dataset.dir)) * limit));
+  });
+}
+
+function triggerDownload(dataset, format, extra = {}) {
+  const p = new URLSearchParams(qs(extra));
+  p.set("format", format);
+  const a = document.createElement("a");
+  a.href = api(`/api/export/${dataset}?${p.toString()}`);
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 function badgeFor(r) {
@@ -434,31 +554,64 @@ function renderLatencyChart(series) {
   svg.innerHTML = out;
 }
 
-function renderTopRules(rules) {
+function renderSource(s) {
+  const kind = s.source_type || "legacy";
+  const role = s.role && s.role !== kind ? ` · ${esc(s.role)}` : "";
+  return `<div class="source">
+    <span class="badge ${s.skill ? "b-ans" : "b-dim"}" title="${kind === "legacy" ? "Recorded before source tracking" : esc(kind)}">${esc(kind)}${role}</span>
+    ${s.skill ? `<strong>${esc(s.skill)}</strong>` : ""}
+    ${s.version ? `<span class="version mono" title="Version: ${esc(s.version)}">${esc(s.version.slice(0, 8))}</span>` : ""}
+    ${s.source_path ? `<span class="mono path">${esc(s.source_path)}</span>` : ""}
+  </div>`;
+}
+
+function renderRuleHit(t, line) {
+  const sources = t.rule_sources?.[line];
+  const hits = Array.isArray(sources) && sources.length ? sources : [{}];
+  return `<div class="rule-hit"><div class="mono">${esc(line)}</div>${hits.map(s => {
+    const reason = s.reason ?? t.reasons?.[line];
+    return `${renderSource(s)}${s.overruled ? '<span class="badge b-over">Overruled</span>' : ""}
+      ${reason ? `<div class="why">Reason: ${esc(reason)}</div>` : ""}`;
+  }).join("")}</div>`;
+}
+
+function renderTopRules(rules, bySkill) {
   const wrap = document.getElementById("rules-wrap");
   if (!rules.length) {
-    wrap.innerHTML = `<div class="empty">No refusals in this window.</div>`;
+    wrap.innerHTML = `<div class="empty">${bySkill ? "No skill-attributed refusals" : "No refusals"} in this window.</div>`;
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Instruction Line</th><th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num">Hidden Tok</th></tr></thead>
+    <thead><tr>${bySkill ? "<th>Skill</th>" : "<th>Source</th><th>Instruction Line</th>"}<th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num" title="All hidden retry tokens on matching traces">Hidden Tok</th><th class="num" title="Calls and tokens for this source on matching traces. Several rules can share a source.">Classifier</th></tr></thead>
     <tbody>${rules.map((r) => `
-      <tr class="clickable" data-rule="${esc(r.rule.slice(0, 80))}">
-        <td class="mono" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>
+      <tr class="clickable" data-rule="${esc(r.rule)}" data-skill="${esc(r.skill)}">
+        ${bySkill ? `<td><strong>${esc(r.skill)}</strong></td>` : `
+          <td>${renderSource(r)}</td>
+          <td class="mono" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>`}
         <td class="num"><strong>${r.fires}</strong></td>
         <td class="num" style="color:var(--green)">${r.obeyed}</td>
         <td class="num" style="color:var(--yellow)">${r.overruled}</td>
         <td class="num">${fmtPct(r.overrule_rate)}</td>
         <td class="num">${fmtMs(r.avg_check_ms)}</td>
         <td class="num">${fmtNum(r.hidden_tokens)}</td>
+        <td class="num">${r.source_type === "legacy" ? "—" : `${fmtNum(r.source_classifier_calls)} calls · ${fmtNum(r.source_classifier_tokens)} tok`}</td>
       </tr>`).join("")}
     </tbody></table></div>`;
-  wrap.querySelectorAll("tr[data-rule]").forEach((tr) => {
+  wrap.querySelectorAll("tr[data-rule]").forEach((tr, i) => {
     tr.addEventListener("click", () => {
+      const source = rules[i];
+      state.source_id = source.source_id || "";
+      const chip = document.getElementById("trace-source");
+      chip.hidden = !state.source_id;
+      chip.textContent = `${source.source_type || ""} ${(source.version || "").slice(0, 8)} ×`;
+      chip.title = `Remove source filter: ${source.source_path || source.source_type}`;
       state.rule_query = tr.dataset.rule;
       state.only_refused = true;
       state.session_id = "";
+      state.trace_offset = 0;
       document.getElementById("rule-filter").value = state.rule_query;
+      document.getElementById("trace-skill").value = tr.dataset.skill;
+      document.getElementById("btn-clear-session").style.display = "none";
       document.getElementById("only-refused").checked = true;
       switchTab("sessions");
     });
@@ -467,11 +620,65 @@ function renderTopRules(rules) {
 
 const BASE = window.location.pathname.replace(/\/+$/, "");
 const api = (p) => `${BASE}${p}`;
+document.getElementById("favicon-link").href = api("/favicon.svg");
+
+const intervalSelect = document.getElementById("refresh-interval");
+const intervalKey = `stepguard:${BASE}:refresh-interval`;
+try {
+  const saved = localStorage.getItem(intervalKey);
+  if ([...intervalSelect.options].some(o => o.value === saved)) intervalSelect.value = saved;
+} catch {} // Browser storage may be unavailable.
+let pollTimer, eventTimer;
+let autoRefreshPending = false;
+
+function liveUpdates() {
+  return state.auto_refresh && !document.hidden && intervalSelect.value === "live";
+}
+
+function resetRefreshTimers() {
+  clearInterval(pollTimer);
+  clearTimeout(eventTimer);
+  if (!state.auto_refresh || document.hidden) return;
+  const seconds = intervalSelect.value === "live" ? 5 : Number(intervalSelect.value);
+  pollTimer = setInterval(autoRefresh, seconds * 1000);
+}
+
+async function autoRefresh() {
+  if (!state.auto_refresh || document.hidden || autoRefreshPending) return;
+  clearTimeout(eventTimer);
+  autoRefreshPending = true;
+  try {
+    await refreshActive();
+  } finally {
+    autoRefreshPending = false;
+  }
+}
+
+function touchUpdated() {
+  const stamp = new Date().toLocaleTimeString([], { hour12: false });
+  document.getElementById("last-updated").textContent = `updated ${stamp}`;
+}
+
+function refreshTab(tab) {
+  if (tab === "overview") return loadOverview();
+  if (tab === "sessions") return loadSessionsAndTraces();
+  if (tab === "cache") return loadCache();
+  if (tab === "live") return loadLiveFeed();
+}
+
+function scheduleRefresh(tab, delay = 350) {
+  if (!liveUpdates() || state.tab !== tab) return;
+  clearTimeout(eventTimer);
+  eventTimer = setTimeout(() => {
+    if (liveUpdates() && state.tab === tab) autoRefresh();
+  }, delay);
+}
 
 async function loadOverview() {
+  const group = document.getElementById("rules-group").value;
   const [sumRes, rulesRes] = await Promise.all([
     fetch(api(`/api/summary?${qs()}`)),
-    fetch(api(`/api/rules?${qs({ limit: 25 })}`)),
+    fetch(api(`/api/rules?${qs({ limit: 25, group_by: group })}`)),
   ]);
   const s = await sumRes.json();
   const { rules } = await rulesRes.json();
@@ -481,20 +688,38 @@ async function loadOverview() {
   renderKPIs(s);
   renderCountChart(s.series);
   renderLatencyChart(s.series);
-  renderTopRules(rules);
+  if (group === document.getElementById("rules-group").value) renderTopRules(rules, group === "skill");
 }
 
+let tracesRequest = 0;
 async function loadSessionsAndTraces() {
+  const request = ++tracesRequest;
   const search = document.getElementById("sess-search").value.trim();
   const [sessRes, traceRes] = await Promise.all([
-    fetch(api(`/api/sessions?${qs({ search, limit: 60 })}`)),
-    fetch(api(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, limit: 120 })}`)),
+    fetch(api(`/api/sessions?${qs({ search, limit: state.session_limit, offset: state.session_offset })}`)),
+    fetch(api(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, source_id: state.source_id, skill: document.getElementById("trace-skill").value.trim(), limit: state.trace_limit, offset: state.trace_offset })}`)),
   ]);
-  const { sessions } = await sessRes.json();
-  const { traces } = await traceRes.json();
+  const sessData = await sessRes.json();
+  const traceData = await traceRes.json();
+  if (request !== tracesRequest) return;
+  const sessions = sessData.sessions || [];
+  const traces = traceData.traces || [];
+  const sessTotal = sessData.total ?? sessions.length;
+  const traceTotal = traceData.total ?? traces.length;
+  if (state.session_offset && state.session_offset >= sessTotal) {
+    state.session_offset = 0;
+    return loadSessionsAndTraces();
+  }
+  if (state.trace_offset && state.trace_offset >= traceTotal) {
+    state.trace_offset = 0;
+    return loadSessionsAndTraces();
+  }
 
-  document.getElementById("sess-count").textContent = `${sessions.length} shown`;
+  document.getElementById("sess-count").textContent = sessions.length === sessTotal
+    ? `${fmtNum(sessTotal)} sessions`
+    : `${sessions.length} of ${fmtNum(sessTotal)} shown`;
   const sl = document.getElementById("sess-list");
+  const sessScroll = sl.scrollTop;
   if (!sessions.length) {
     sl.innerHTML = `<div class="empty">No sessions in window.</div>`;
   } else {
@@ -513,25 +738,33 @@ async function loadSessionsAndTraces() {
     sl.querySelectorAll(".sess-item").forEach((el) => {
       el.addEventListener("click", () => {
         state.session_id = el.dataset.sid === state.session_id ? "" : el.dataset.sid;
+        state.trace_offset = 0;
         document.getElementById("btn-clear-session").style.display = state.session_id ? "" : "none";
         loadSessionsAndTraces();
       });
     });
   }
+  sl.scrollTop = sessScroll;
+  renderPager("sess-pager", state.session_offset, state.session_limit, sessTotal, (off) => {
+    state.session_offset = off;
+    loadSessionsAndTraces();
+  });
 
-  document.getElementById("trace-heading").innerHTML = `${state.session_id ? "Session Timeline" : "Recent Traces"} <span class="hint">${traces.length} records</span>`;
+  document.getElementById("trace-heading").innerHTML = `${state.session_id ? "Session Timeline" : "Recent Traces"} <span class="hint">${traces.length} of ${fmtNum(traceTotal)} records</span>`;
   const tl = document.getElementById("trace-list");
+  const traceScroll = tl.scrollTop;
   if (!traces.length) {
     tl.innerHTML = `<div class="empty">No matching traces.</div>`;
+    renderPager("trace-pager", state.trace_offset, state.trace_limit, traceTotal, (off) => {
+      state.trace_offset = off;
+      loadSessionsAndTraces();
+    });
     return;
   }
   const ordered = state.session_id ? [...traces].reverse() : traces;
   tl.innerHTML = ordered.map((t) => {
     const cls = t.broken_count > 0 ? (t.overruled ? "overruled" : "refused") : "passed";
-    const rulesHtml = (t.broken_lines || []).map((line) => {
-      const reason = (t.reasons || {})[line];
-      return `<div class="rule-hit"><div class="mono">${esc(line)}</div>${reason ? `<div class="why">Reason: ${esc(reason)}</div>` : ""}</div>`;
-    }).join("");
+    const rulesHtml = (t.broken_lines || []).map(line => renderRuleHit(t, line)).join("");
     const callsHtml = (t.calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
     const secondHtml = (t.second_calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
     return `
@@ -551,32 +784,56 @@ async function loadSessionsAndTraces() {
         ${t.second_text_preview ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement answer:</div><div class="codebox">${esc(t.second_text_preview.slice(0, 400))}</div>` : ""}
       </div>`;
   }).join("");
+  tl.scrollTop = traceScroll;
+  renderPager("trace-pager", state.trace_offset, state.trace_limit, traceTotal, (off) => {
+    state.trace_offset = off;
+    loadSessionsAndTraces();
+  });
 }
 
+function cacheFilters() {
+  return {
+    q: document.getElementById("cache-q").value.trim(),
+    kind: document.getElementById("cache-kind").value,
+    source_type: document.getElementById("cache-source").value,
+    skill: document.getElementById("cache-skill").value,
+    non_empty: document.getElementById("cache-nonempty").checked ? 1 : 0,
+  };
+}
+
+let cacheRequest = 0;
 async function loadCache() {
-  const q = document.getElementById("cache-q").value.trim();
-  const kind = document.getElementById("cache-kind").value;
-  const nonEmpty = document.getElementById("cache-nonempty").checked ? 1 : 0;
-  const res = await fetch(api(`/api/cache?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&non_empty=${nonEmpty}&limit=150`));
+  const request = ++cacheRequest;
+  const filters = cacheFilters();
+  document.getElementById("btn-skill-clear").disabled = !filters.skill;
+  const res = await fetch(api(`/api/cache?${new URLSearchParams(filters)}&limit=150`));
   const data = await res.json();
+  if (request !== cacheRequest) return;
+  const skills = data.skills || [];
+  if (filters.skill && !skills.includes(filters.skill)) skills.push(filters.skill);
+  updateSelect("cache-skill", skills, "All skills");
   const st = data.stats;
   document.getElementById("cache-summary").textContent =
-    `${fmtNum(st.size)} / ${fmtNum(st.capacity)} entries · ${fmtNum(st.non_empty)} active rules · hit rate ${fmtPct(st.hit_rate)}`;
+    `${data.entries.length} shown · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} total entries · ${fmtNum(st.non_empty)} non-empty · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
   if (!data.entries.length) {
     wrap.innerHTML = `<div class="empty">No cached entries match.</div>`;
     return;
   }
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th></th></tr></thead>
+    <thead><tr><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
     <tbody>${data.entries.map((e) => `
       <tr>
+        <td>${renderSource(e)}</td>
         <td><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
         <td class="mono" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
         <td class="mono" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
-        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" onclick="invalidateKey('${esc(e.key)}')">Invalidate</button></td>
+        <td class="num">${fmtNum(e.hits)}</td>
+        <td>${fmtDateTime(e.last_used) || "—"}</td>
+        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">Invalidate</button></td>
       </tr>`).join("")}
     </tbody></table></div>`;
+  wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
 }
 
 async function invalidateKey(key) {
@@ -602,7 +859,12 @@ async function openTrace(id) {
     <div style="font-size:12px;color:var(--subtext);margin-bottom:8px">Session: <span class="mono">${esc(t.session_label)}</span></div>
     ${t.calls && t.calls.length ? `<h4>Proposed Calls</h4><div class="codebox">${esc(JSON.stringify(t.calls, null, 2))}</div>` : ""}
     ${t.answer_preview ? `<h4>Held Answer</h4><div class="codebox">${esc(t.answer_preview)}</div>` : ""}
-    ${t.broken_lines && t.broken_lines.length ? `<h4>Broken Instructions</h4>` + t.broken_lines.map((l) => `<div class="rule-hit"><div class="mono">${esc(l)}</div>${(t.reasons || {})[l] ? `<div class="why">Reason: ${esc(t.reasons[l])}</div>` : ""}</div>`).join("") : ""}
+    ${t.broken_lines?.length ? `<h4>Broken Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
+    ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
+      <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
+      <tbody>${t.classifier_sources.map(u => `<tr><td>${renderSource(u)}</td><td class="num">${fmtNum(u.calls)}</td>
+        <td class="num">${fmtNum(u.prompt_tokens)}</td><td class="num">${fmtNum(u.cached_tokens)}</td>
+        <td class="num">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
     ${t.why && t.why.length ? `<h4>Classifier Verdicts (raw why)</h4><div class="codebox">${esc(JSON.stringify(t.why, null, 2))}</div>` : ""}
     ${t.second_calls ? `<h4>Replacement Calls</h4><div class="codebox">${esc(JSON.stringify(t.second_calls, null, 2))}</div>` : ""}
     ${t.second_text_preview ? `<h4>Replacement Answer</h4><div class="codebox">${esc(t.second_text_preview)}</div>` : ""}
@@ -614,13 +876,19 @@ async function openTrace(id) {
 function renderLiveTable() {
   const onlyRef = document.getElementById("live-refused-only").checked;
   const rows = state.liveEvents.filter((e) => !onlyRef || e.broken_count > 0);
+  const pageSize = state.live_page_size;
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  if (state.live_page >= pages) state.live_page = pages - 1;
+  const start = state.live_page * pageSize;
+  const pageRows = rows.slice(start, start + pageSize);
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
     tb.innerHTML = `<tr><td colspan="9" class="empty">Waiting for live checks…</td></tr>`;
+    renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
-  tb.innerHTML = rows.slice(0, 150).map((r) => `
+  tb.innerHTML = pageRows.map((r) => `
     <tr class="clickable" onclick="openTrace(${r.id})">
       <td class="mono">${fmtTime(r.created_at)}</td>
       <td>${badgeFor(r)}</td>
@@ -632,6 +900,33 @@ function renderLiveTable() {
       <td class="num">${fmtMs(r.check_ms)}</td>
       <td class="num">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
+  renderPager("live-pager", start, pageSize, rows.length, (off) => {
+    state.live_page = Math.floor(off / pageSize);
+    renderLiveTable();
+  });
+}
+
+function mergeLiveEvents(events, filterCleared = false) {
+  const byId = new Map();
+  for (const e of state.liveEvents) {
+    if (e && e.id != null) byId.set(e.id, e);
+  }
+  for (const e of events || []) {
+    if (!e || e.id == null) continue;
+    if (filterCleared && state.liveClearedAt && e.created_at && e.created_at <= state.liveClearedAt) continue;
+    byId.set(e.id, e);
+  }
+  state.liveEvents = [...byId.values()]
+    .sort((a, b) => (b.created_at || 0) - (a.created_at || 0) || (b.id || 0) - (a.id || 0))
+    .slice(0, 1000);
+}
+
+async function loadLiveFeed() {
+  const res = await fetch(api("/api/traces?window=86400&limit=200"));
+  if (!res.ok) return;
+  const data = await res.json();
+  mergeLiveEvents(data.traces || [], true);
+  renderLiveTable();
 }
 
 function switchTab(tab) {
@@ -642,74 +937,182 @@ function switchTab(tab) {
 }
 
 function refreshActive() {
-  if (state.tab === "overview") loadOverview();
-  else if (state.tab === "sessions") loadSessionsAndTraces();
-  else if (state.tab === "cache") loadCache();
-  else if (state.tab === "live") renderLiveTable();
+  if (state.tab !== "live") document.getElementById("live-count").textContent = String(state.liveEvents.length);
+  return refreshTab(state.tab).then(touchUpdated).catch(() => {});
 }
 
 function connectSSE() {
   const dot = document.getElementById("sse-dot");
   const lbl = document.getElementById("sse-label");
   const es = new EventSource(api("/api/stream"));
-  es.onopen = () => { dot.classList.add("live"); lbl.textContent = "live"; };
+  es.onopen = () => {
+    const wasDisconnected = state.sseConnected === false;
+    state.sseConnected = true;
+    dot.classList.add("live");
+    lbl.textContent = "live";
+    if (wasDisconnected && liveUpdates()) autoRefresh();
+  };
   es.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "trace") {
-        state.liveEvents.unshift(msg);
-        if (state.liveEvents.length > 250) state.liveEvents.pop();
-        renderLiveTable();
-        if (state.tab === "overview") loadOverview();
-        else if (state.tab === "sessions") loadSessionsAndTraces();
+        mergeLiveEvents([msg]);
+        if (liveUpdates()) renderLiveTable();
+        scheduleRefresh("overview", 450);
+        scheduleRefresh("sessions", 300);
+        scheduleRefresh("cache", 900);
+      } else if (msg.type === "cache") {
+        scheduleRefresh("cache", 350);
+        scheduleRefresh("overview", 700);
       }
     } catch {}
   };
-  es.onerror = () => { dot.classList.remove("live"); lbl.textContent = "reconnecting…"; };
+  es.onerror = () => {
+    state.sseConnected = false;
+    dot.classList.remove("live");
+    lbl.textContent = "reconnecting…";
+  };
 }
 
 document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 document.querySelectorAll("#window-pills button").forEach((b) => {
   b.addEventListener("click", () => {
     state.window_s = Number(b.dataset.win);
+    state.session_offset = 0;
+    state.trace_offset = 0;
     document.querySelectorAll("#window-pills button").forEach((x) => x.classList.toggle("active", x === b));
     refreshActive();
   });
 });
 for (const [id, key] of [["f-route", "route"], ["f-model", "model"], ["f-client", "client"]]) {
-  document.getElementById(id).addEventListener("change", (e) => { state[key] = e.target.value; refreshActive(); });
+  document.getElementById(id).addEventListener("change", (e) => {
+    state[key] = e.target.value;
+    state.session_offset = 0;
+    state.trace_offset = 0;
+    refreshActive();
+  });
 }
 document.getElementById("btn-refresh").addEventListener("click", refreshActive);
-document.getElementById("live-refused-only").addEventListener("change", renderLiveTable);
-document.getElementById("live-clear").addEventListener("click", () => { state.liveEvents = []; renderLiveTable(); });
-document.getElementById("sess-search").addEventListener("input", () => { if (state.tab === "sessions") loadSessionsAndTraces(); });
-document.getElementById("rule-filter").addEventListener("input", (e) => { state.rule_query = e.target.value.trim(); if (state.tab === "sessions") loadSessionsAndTraces(); });
-document.getElementById("only-refused").addEventListener("change", (e) => { state.only_refused = e.target.checked; loadSessionsAndTraces(); });
+intervalSelect.addEventListener("change", () => {
+  try { localStorage.setItem(intervalKey, intervalSelect.value); } catch {}
+  resetRefreshTimers();
+  if (liveUpdates()) autoRefresh();
+});
+document.getElementById("btn-auto-refresh").addEventListener("click", (e) => {
+  state.auto_refresh = !state.auto_refresh;
+  const btn = e.currentTarget;
+  btn.classList.toggle("active", state.auto_refresh);
+  btn.setAttribute("aria-pressed", String(state.auto_refresh));
+  btn.textContent = `Auto-refresh: ${state.auto_refresh ? "on" : "off"}`;
+  resetRefreshTimers();
+  if (state.auto_refresh) autoRefresh();
+});
+document.getElementById("live-refused-only").addEventListener("change", () => {
+  state.live_page = 0;
+  renderLiveTable();
+});
+document.getElementById("live-page-size").addEventListener("change", (e) => {
+  state.live_page_size = Number(e.target.value) || 50;
+  state.live_page = 0;
+  renderLiveTable();
+});
+document.getElementById("live-clear").addEventListener("click", () => {
+  const maxTs = state.liveEvents.reduce((m, e) => Math.max(m, e.created_at || 0), 0);
+  state.liveClearedAt = maxTs || Date.now() / 1000;
+  state.liveEvents = [];
+  state.live_page = 0;
+  renderLiveTable();
+});
+document.getElementById("sess-search").addEventListener("input", () => {
+  state.session_offset = 0;
+  if (state.tab === "sessions") loadSessionsAndTraces();
+});
+document.getElementById("rule-filter").addEventListener("input", (e) => {
+  state.rule_query = e.target.value.trim();
+  state.trace_offset = 0;
+  if (state.tab === "sessions") loadSessionsAndTraces();
+});
+function clearTraceSource() {
+  state.source_id = "";
+  document.getElementById("trace-source").hidden = true;
+  state.trace_offset = 0;
+  loadSessionsAndTraces();
+}
+document.getElementById("trace-source").addEventListener("click", clearTraceSource);
+document.getElementById("trace-skill").addEventListener("input", clearTraceSource);
+document.getElementById("only-refused").addEventListener("change", (e) => {
+  state.only_refused = e.target.checked;
+  state.trace_offset = 0;
+  loadSessionsAndTraces();
+});
 document.getElementById("btn-clear-session").addEventListener("click", () => {
   state.session_id = "";
+  state.trace_offset = 0;
   document.getElementById("btn-clear-session").style.display = "none";
   loadSessionsAndTraces();
 });
 document.getElementById("cache-q").addEventListener("input", loadCache);
 document.getElementById("cache-kind").addEventListener("change", loadCache);
+document.getElementById("cache-source").addEventListener("change", loadCache);
+document.getElementById("cache-skill").addEventListener("change", loadCache);
 document.getElementById("cache-nonempty").addEventListener("change", loadCache);
+document.getElementById("btn-skill-clear").addEventListener("click", async () => {
+  const { skill } = cacheFilters();
+  if (!skill || !confirm(`Invalidate all versions and reference files for "${skill}", including entries hidden by filters?`)) return;
+  const notice = document.getElementById("cache-notice");
+  try {
+    const res = await fetch(api(`/api/cache/skill?${new URLSearchParams({skill})}`), { method: "DELETE" });
+    if (!res.ok) throw new Error();
+    notice.textContent = `Invalidated ${(await res.json()).cleared} entries for ${skill}.`;
+  } catch {
+    notice.textContent = `Could not confirm invalidation for ${skill}.`;
+  }
+  loadCache();
+});
 document.getElementById("btn-cache-clear").addEventListener("click", async () => {
   if (!confirm("Clear all cached KNOWN rule classifications? Next steps will re-classify once.")) return;
   await fetch(api("/api/cache"), { method: "DELETE" });
   loadCache();
 });
+document.getElementById("export-summary").addEventListener("click", () => {
+  triggerDownload("summary", document.getElementById("overview-export-fmt").value);
+});
+document.getElementById("rules-group").addEventListener("change", refreshActive);
+document.getElementById("export-rules").addEventListener("click", () => {
+  triggerDownload("rules", document.getElementById("overview-export-fmt").value, {
+    group_by: document.getElementById("rules-group").value,
+  });
+});
+document.getElementById("export-sessions").addEventListener("click", () => {
+  triggerDownload("sessions", document.getElementById("export-format").value, {
+    search: document.getElementById("sess-search").value.trim(),
+  });
+});
+document.getElementById("export-traces").addEventListener("click", () => {
+  triggerDownload("traces", document.getElementById("export-format").value, {
+    session_id: state.session_id,
+    only_refused: state.only_refused ? 1 : "",
+    rule: state.rule_query,
+    source_id: state.source_id,
+    skill: document.getElementById("trace-skill").value.trim(),
+  });
+});
+document.getElementById("btn-cache-export").addEventListener("click", () => {
+  triggerDownload("cache", document.getElementById("cache-export-fmt").value, cacheFilters());
+});
 document.getElementById("drawer-close").addEventListener("click", () => document.getElementById("drawer-bg").classList.remove("open"));
 document.getElementById("drawer-bg").addEventListener("click", (e) => { if (e.target.id === "drawer-bg") e.target.classList.remove("open"); });
 
-// Preload recent traces into the live feed on page load so it isn't empty on refresh.
-fetch(api("/api/traces?window=86400&limit=40")).then((r) => r.json()).then((d) => {
-  if (d.traces && d.traces.length) {
-    state.liveEvents = d.traces;
-    renderLiveTable();
-  }
-}).catch(() => {});
+resetRefreshTimers();
+document.addEventListener("visibilitychange", () => {
+  resetRefreshTimers();
+  if (!document.hidden) autoRefresh();
+});
 
-loadOverview();
+// Preload recent traces into the live feed on page load so it isn't empty on refresh.
+loadLiveFeed().catch(() => {});
+
+Promise.resolve(loadOverview()).then(touchUpdated).catch(() => {});
 connectSSE();
 </script>
 </body>
