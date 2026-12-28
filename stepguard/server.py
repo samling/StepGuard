@@ -1,0 +1,109 @@
+"""Dual-port asyncio server running StepGuard inference (:4010) and Web UI/Admin (:4011)."""
+
+import argparse
+import asyncio
+import logging
+import signal
+import time
+import uvicorn
+
+from . import reranker, step_check
+from .admin import create_admin_app
+from .config import AppConfig, load_config
+from .proxy import create_proxy_app
+from .storage import Storage
+from .upstream import UpstreamClient
+
+logger = logging.getLogger("stepguard")
+
+
+def configure_reranker(cfg: AppConfig):
+    rr = cfg.reranker
+    reranker.RERANKER_URL = rr.url
+    reranker.RERANKER_MODEL = rr.model
+    reranker.RERANKER_API_KEY = rr.api_key
+    reranker.RERANKER_TIMEOUT_S = rr.timeout_s
+    reranker.RERANKER_NORMALIZE = rr.normalize
+    reranker.RERANKER_SKILL_TOP_K = rr.skill_top_k
+    reranker.RERANKER_SKILL_MIN_SCORE = rr.skill_min_score
+    reranker.RERANKER_RULE_MIN_SCORE = rr.rule_min_score
+
+
+async def run_servers(cfg: AppConfig):
+    started_at = time.time()
+    configure_reranker(cfg)
+    storage = Storage(
+        cfg.storage.db_path,
+        known_capacity=cfg.storage.known_cache_capacity,
+        trace_retention_days=cfg.storage.trace_retention_days,
+        max_traces=cfg.storage.max_traces,
+        jsonl_mirror_path=cfg.storage.jsonl_mirror_path,
+    )
+    step_check.bind_storage(storage)
+    upstream = UpstreamClient()
+
+    proxy_app = create_proxy_app(cfg, storage, upstream)
+    admin_app = create_admin_app(cfg, storage, started_at=started_at)
+
+    proxy_srv = uvicorn.Server(
+        uvicorn.Config(
+            proxy_app,
+            host=cfg.inference_host,
+            port=cfg.inference_port,
+            log_level="warning",
+            access_log=False,
+        )
+    )
+    admin_srv = uvicorn.Server(
+        uvicorn.Config(
+            admin_app,
+            host=cfg.admin_host,
+            port=cfg.admin_port,
+            log_level="warning",
+            access_log=False,
+        )
+    )
+
+    # Disable uvicorn's own signal handlers so one SIGINT/SIGTERM shuts down both cleanly.
+    proxy_srv.install_signal_handlers = lambda: None
+    admin_srv.install_signal_handlers = lambda: None
+
+    loop = asyncio.get_running_loop()
+
+    def _shutdown():
+        proxy_srv.should_exit = True
+        admin_srv.should_exit = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _shutdown)
+        except NotImplementedError:
+            pass
+
+    logger.info(
+        "stepguard starting inference=%s:%d admin=%s:%d routes=%s db=%s",
+        cfg.inference_host,
+        cfg.inference_port,
+        cfg.admin_host,
+        cfg.admin_port,
+        sorted(cfg.routes.keys()),
+        cfg.storage.db_path or ":memory:",
+    )
+    try:
+        await asyncio.gather(proxy_srv.serve(), admin_srv.serve())
+    finally:
+        await upstream.aclose()
+        await reranker.aclose()
+        storage.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="StepGuard standalone instruction-adherence proxy and UI")
+    parser.add_argument("--config", "-c", default=None, help="Path to config.yaml")
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    asyncio.run(run_servers(cfg))
+
+
+if __name__ == "__main__":
+    main()

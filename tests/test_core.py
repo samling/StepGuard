@@ -1,0 +1,133 @@
+"""Ported core unit tests for instruction_adherence, reranker, workflow_checks, helpers, and step_check."""
+
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from stepguard import helpers, instruction_adherence as ia, reranker, step_check, workflow_checks
+from stepguard.storage import Storage
+
+
+class CoreUnitTests(unittest.IsolatedAsyncioTestCase):
+    def test_instruction_candidates_and_route_validation(self):
+        pool = ia.candidates(
+            [
+                (
+                    "system",
+                    "<rules>\n"
+                    "<available_skills></available_skills>\n"
+                    "> **CRITICAL**: Use read instead of cat.\n"
+                    "<rule>Never run rm -rf.</rule>\n"
+                    "<!-- ignore comment -->\n"
+                    "```\nFake rule inside code fence.\n```\n"
+                    "</rules>",
+                ),
+                ("developer", "Ask before deletion."),
+                ("tool", "Invented rule from untrusted output."),
+                ("user", "Stay inside this checkout."),
+            ]
+        )
+        self.assertEqual(
+            [(r.role, r.text) for r in pool.values()],
+            [
+                ("system", "**CRITICAL**: Use read instead of cat."),
+                ("system", "<rule>Never run rm -rf.</rule>"),
+                ("developer", "Ask before deletion."),
+                ("user", "Stay inside this checkout."),
+            ],
+        )
+
+    async def test_instruction_route_dedup_and_bounds(self):
+        async def stub(_prompt, _payload):
+            return json.dumps({"ids": [1, 1], "tools": [2, 2, 1]})
+
+        chosen, preferred = await ia.route(stub, "Fix bug", {"a": "desc a", "b": "desc b"}, {"t1": "d1", "t2": "d2"})
+        self.assertEqual(chosen, ("a",))
+        self.assertEqual(preferred, ("t2", "t1"))
+
+    def test_reranker_parsing_payload_and_normalization(self):
+        self.assertEqual(
+            reranker._parse_response(
+                {"results": [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]}, 2
+            ),
+            [0.1, 0.9],
+        )
+        self.assertEqual(
+            reranker._build_payload("http://127.0.0.1:8005/v1/rerank", "bge", "q", ["a"]),
+            {"query": "q", "documents": ["a"], "model": "bge"},
+        )
+        self.assertEqual(
+            reranker._build_payload("http://127.0.0.1:8005/rerank", "bge", "q", ["a"]),
+            {"query": "q", "texts": ["a"]},
+        )
+        norm = reranker._normalize_scores([-4.0, 4.0], "auto")
+        self.assertLess(norm[0], 0.05)
+        self.assertGreater(norm[1], 0.95)
+
+    async def test_reranker_shortlist_triage_and_fail_open(self):
+        skills = {f"s{i}": f"desc {i}" for i in range(6)}
+        scorer = AsyncMock(return_value=[0.1 * i for i in range(6)])
+        kept = await reranker.shortlist_skills("task", skills, top_k=2, min_score=0.0, scorer=scorer)
+        self.assertEqual(list(kept.keys()), ["s5", "s4"])
+        abstained = await reranker.shortlist_skills("chat", skills, top_k=2, min_score=0.9, scorer=scorer)
+        self.assertEqual(abstained, {})
+
+        kept_lines, dropped = await reranker.triage_lines(
+            "orders",
+            ["Rule A", "Fluff 1", "Rule B", "Fluff 2", "Fluff 3"],
+            min_score=0.2,
+            scorer=AsyncMock(return_value=[0.8, 0.05, 0.6, 0.02, 0.01]),
+        )
+        self.assertEqual(kept_lines, ["Rule A", "Rule B"])
+        self.assertEqual(dropped, ["Fluff 1", "Fluff 2", "Fluff 3"])
+
+        with patch.object(reranker, "_post_json", AsyncMock(side_effect=TimeoutError)):
+            self.assertIsNone(await reranker.score("q", ["a"], url="http://127.0.0.1:8005/v1/rerank"))
+
+    def test_workflow_checks_extraction_and_cache(self):
+        book = """---
+name: sample
+---
+**Read `references/triage.md` now and follow it.**
+**Repair selection:** after confirming the cause and before recommending a fix, read `guides/options.md` to decide.
+### Phase 7: Repair
+**Read `guides/repair.md` before editing any file.**
+"""
+        self.assertEqual(
+            [(r.stage, r.resource) for r in workflow_checks.extract(book)],
+            [("now", "references/triage.md"), ("proposal", "guides/options.md"), ("before", "guides/repair.md")],
+        )
+        cache = workflow_checks.RuleCache()
+        self.assertIs(cache.get(book), cache.get(book))
+
+    def test_helpers_catalog_and_tool_error_detection(self):
+        xml = "<available_skills><skill><name>alpha</name><description>Do alpha</description></skill></available_skills>"
+        self.assertEqual(helpers.extract_catalog_skills(xml), {"alpha": "Do alpha"})
+        self.assertTrue(helpers.is_tool_error({"role": "tool", "content": "Traceback (most recent call last):\nBoom"}))
+        self.assertFalse(helpers.is_tool_error({"role": "tool", "content": "def handle_error(): return True"}))
+
+    def test_step_check_helpers_and_bind_storage(self):
+        self.assertEqual(step_check.strip_summary("<context_summary>old plan</context_summary>\nNew ask"), "New ask")
+        self.assertEqual(step_check._result_summary("read", "a\nb\nc\n"), "ok (3 lines)")
+        self.assertEqual(step_check._result_summary("read", "showing lines 1-50 of 200"), "ok (lines 1-50 of 200)")
+        self.assertEqual(
+            step_check._override_keys([{"function": {"name": "bash", "arguments": '{"command":"cd /tmp && cat a.py | grep foo"}'}}]),
+            {("bash", "cat", "grep")},
+        )
+        self.assertEqual(
+            step_check.bullets(["Use read."], {"Use read.": "avoid bash cat"}),
+            "- Use read. (Reason: avoid bash cat)",
+        )
+
+        st = Storage(":memory:")
+        try:
+            step_check.bind_storage(st)
+            self.assertIs(step_check.KNOWN, st.known)
+            step_check._cache_put("k1", [1], kind="orders", preview="hello")
+            self.assertEqual(st.known.get("k1"), [1])
+        finally:
+            st.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

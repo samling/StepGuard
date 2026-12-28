@@ -1,0 +1,134 @@
+"""Tests for YAML + environment configuration loading, routing, overrides, and secret redaction."""
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from stepguard.config import load_config
+
+
+class ConfigTests(unittest.TestCase):
+    def test_yaml_env_resolution_model_overrides_and_redaction(self):
+        yaml_text = """
+inference:
+  host: "127.0.0.1"
+  port: 4110
+admin:
+  host: "127.0.0.1"
+  port: 4111
+storage:
+  db_path: "/tmp/sg.sqlite3"
+  trace_retention_days: 7
+  max_traces: 5000
+  known_cache_capacity: 1024
+reranker:
+  url: "${TEST_RERANKER_URL:-}"
+  model: "bge-test"
+defaults:
+  step_check: true
+  workflow_enabled: false
+  workflow_checks: "adaptive"
+  structured: "auto"
+  sum_retry_usage: true
+  hold_max_chars: 4000
+  concurrency: 3
+default_route: "spark"
+routes:
+  spark:
+    upstream_base: "http://127.0.0.1:8000/v1/"
+    api_key: "os.environ/TEST_SPARK_KEY"
+    classifier_model: "lite-model"
+    classifier_api_key: "secret-cls-key"
+    classifier_params:
+      temperature: 0
+    models:
+      lite-model:
+        step_check: false
+        workflow_checks: "off"
+      custom-model:
+        classifier_model: "self"
+        classifier_params:
+          max_tokens: 256
+  remote:
+    upstream_base: "https://api.example.com/v1"
+    api_key: "${TEST_REMOTE_KEY:-fallback-key}"
+    forward_auth: true
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+            tf.write(yaml_text)
+            cfg_path = tf.name
+        try:
+            env = {
+                "TEST_SPARK_KEY": "super-secret-spark",
+                "TEST_RERANKER_URL": "http://127.0.0.1:8005/v1/rerank",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                cfg = load_config(cfg_path)
+
+            self.assertEqual(cfg.inference_port, 4110)
+            self.assertEqual(cfg.admin_port, 4111)
+            self.assertEqual(cfg.storage.trace_retention_days, 7)
+            self.assertEqual(cfg.reranker.url, "http://127.0.0.1:8005/v1/rerank")
+
+            # Route resolution
+            self.assertEqual(cfg.resolve_route(None).name, "spark")
+            self.assertEqual(cfg.resolve_route("remote").name, "remote")
+            self.assertIsNone(cfg.resolve_route("nonexistent"))
+
+            spark = cfg.resolve_route("spark")
+            self.assertEqual(spark.upstream_base, "http://127.0.0.1:8000/v1")
+            self.assertEqual(spark.api_key, "super-secret-spark")
+
+            # Default model inherits route + defaults
+            eff_main = cfg.effective(spark, "main-model")
+            self.assertTrue(eff_main.step_check)
+            self.assertFalse(eff_main.workflow_enabled)
+            self.assertEqual(eff_main.workflow_checks, "adaptive")
+            self.assertEqual(eff_main.classifier_model, "lite-model")
+            self.assertEqual(eff_main.classifier_api_key, "secret-cls-key")
+            self.assertEqual(eff_main.classifier_params, {"temperature": 0})
+            self.assertEqual(eff_main.hold_max_chars, 4000)
+
+            # Model override disables step_check
+            eff_lite = cfg.effective(spark, "lite-model")
+            self.assertFalse(eff_lite.step_check)
+            self.assertEqual(eff_lite.workflow_checks, "off")
+
+            # "self" resolves classifier_model to requested model and merges params
+            eff_custom = cfg.effective(spark, "custom-model")
+            self.assertEqual(eff_custom.classifier_model, "custom-model")
+            self.assertEqual(eff_custom.classifier_params, {"temperature": 0, "max_tokens": 256})
+
+            # Remote fallback env default
+            remote = cfg.resolve_route("remote")
+            self.assertEqual(remote.api_key, "fallback-key")
+            self.assertTrue(remote.forward_auth)
+
+            # Sanitized output never exposes secrets
+            safe = str(cfg.sanitized_dict())
+            self.assertNotIn("super-secret-spark", safe)
+            self.assertNotIn("secret-cls-key", safe)
+            self.assertNotIn("fallback-key", safe)
+        finally:
+            os.unlink(cfg_path)
+
+    def test_env_only_single_route(self):
+        with patch.dict(
+            os.environ,
+            {
+                "STEPGUARD_UPSTREAM_BASE": "http://127.0.0.1:9000/v1/",
+                "STEPGUARD_UPSTREAM_API_KEY": "k",
+                "STEPGUARD_CLASSIFIER_MODEL": "small",
+            },
+            clear=False,
+        ):
+            cfg = load_config("/nonexistent/path.yaml")
+        route = cfg.resolve_route(None)
+        self.assertIsNotNone(route)
+        self.assertEqual(route.upstream_base, "http://127.0.0.1:9000/v1")
+        self.assertEqual(route.classifier_model, "small")
+
+
+if __name__ == "__main__":
+    unittest.main()

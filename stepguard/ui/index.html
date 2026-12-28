@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>StepGuard — Live Metrics &amp; Trace Console</title>
+<style>
+  :root {
+    --bg: #11111b;
+    --mantle: #181825;
+    --surface0: #1e1e2e;
+    --surface1: #2a2b3d;
+    --surface2: #36384f;
+    --border: #313244;
+    --text: #cdd6f4;
+    --subtext: #a6adc8;
+    --muted: #6c7086;
+    --blue: #89b4fa;
+    --mauve: #cba6f7;
+    --green: #a6e3a1;
+    --yellow: #f9e2af;
+    --peach: #fab387;
+    --red: #f38ba8;
+    --teal: #94e2d5;
+    --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.45;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(24, 24, 37, 0.94); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+  .brand .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); transition: background 0.2s; }
+  .brand .dot.live { background: var(--green); box-shadow: 0 0 8px rgba(166,227,161,0.7); }
+  .brand .sub { font-weight: 500; font-size: 11.5px; color: var(--subtext); }
+  nav { display: flex; gap: 4px; margin-left: 8px; }
+  nav button {
+    background: transparent; color: var(--subtext); border: 1px solid transparent;
+    padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 500; font-size: 13px;
+  }
+  nav button:hover { background: var(--surface0); color: var(--text); }
+  nav button.active { background: var(--surface1); color: var(--blue); border-color: var(--surface2); }
+  .controls { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pills { display: inline-flex; background: var(--surface0); border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .pills button {
+    background: transparent; color: var(--subtext); border: 0; padding: 5px 9px; cursor: pointer; font-size: 12px; font-weight: 500;
+  }
+  .pills button.active { background: var(--blue); color: #11111b; font-weight: 700; }
+  select, input[type="text"], input[type="search"] {
+    background: var(--surface0); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 9px; font-size: 12.5px; font-family: inherit;
+  }
+  select:focus, input:focus { outline: 1px solid var(--blue); border-color: var(--blue); }
+  .btn {
+    background: var(--surface1); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font-size: 12.5px; cursor: pointer; font-weight: 500;
+  }
+  .btn:hover { background: var(--surface2); }
+  .btn.danger { color: var(--red); border-color: rgba(243,139,168,0.35); }
+  .btn.danger:hover { background: rgba(243,139,168,0.14); }
+  main { max-width: 1480px; margin: 0 auto; padding: 18px 20px 48px; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--surface0); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  }
+  .kpi-label { font-size: 11.5px; color: var(--subtext); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .kpi-val { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 12px; color: var(--subtext); margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
+  .card h3 span.hint { font-size: 11.5px; font-weight: 400; color: var(--subtext); }
+  svg.chart { width: 100%; height: 180px; display: block; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left; font-weight: 600; color: var(--subtext); font-size: 11.5px;
+    text-transform: uppercase; letter-spacing: 0.03em; padding: 8px 10px;
+    border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  td { padding: 8px 10px; border-bottom: 1px solid rgba(49,50,68,0.6); vertical-align: top; }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr.clickable:hover { background: rgba(137,180,250,0.06); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .trunc { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px;
+    font-weight: 600; letter-spacing: 0.02em; white-space: nowrap;
+  }
+  .b-pass { background: rgba(166,227,161,0.14); color: var(--green); }
+  .b-ref { background: rgba(243,139,168,0.16); color: var(--red); }
+  .b-over { background: rgba(249,226,175,0.18); color: var(--yellow); }
+  .b-ans { background: rgba(203,166,247,0.18); color: var(--mauve); }
+  .b-err { background: rgba(250,179,135,0.18); color: var(--peach); }
+  .b-dim { background: rgba(108,112,134,0.2); color: var(--subtext); }
+
+  .split { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 980px) { .split { grid-template-columns: 1fr; } }
+  .sess-list { max-height: 74vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .sess-item {
+    background: var(--mantle); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer;
+  }
+  .sess-item:hover { border-color: var(--surface2); background: var(--surface1); }
+  .sess-item.active { border-color: var(--blue); background: rgba(137,180,250,0.09); }
+  .sess-title { font-weight: 600; font-size: 12.5px; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess-meta { font-size: 11.5px; color: var(--subtext); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .step-card {
+    background: var(--mantle); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px 14px; margin-bottom: 10px;
+  }
+  .step-card.refused { border-left: 3px solid var(--red); }
+  .step-card.overruled { border-left: 3px solid var(--yellow); }
+  .step-card.passed { border-left: 3px solid var(--green); }
+  .step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .step-head .right { margin-left: auto; font-size: 11.5px; color: var(--subtext); font-variant-numeric: tabular-nums; }
+  .codebox {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px 10px; font-family: var(--mono); font-size: 11.5px; overflow-x: auto;
+    white-space: pre-wrap; word-break: break-word; margin: 6px 0; color: var(--text);
+  }
+  .rule-hit {
+    background: rgba(243,139,168,0.08); border: 1px solid rgba(243,139,168,0.28);
+    border-radius: 6px; padding: 7px 10px; margin: 6px 0; font-size: 12.5px;
+  }
+  .rule-hit .why { color: var(--yellow); font-size: 12px; margin-top: 3px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .empty { color: var(--muted); padding: 28px; text-align: center; font-size: 13px; }
+
+  .drawer-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 40; display: none; justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer {
+    width: min(760px, 95vw); height: 100%; background: var(--mantle);
+    border-left: 1px solid var(--border); padding: 18px 20px; overflow-y: auto;
+  }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .drawer-head h2 { margin: 0; font-size: 16px; }
+  .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: 12px; }
+  .kv div { background: var(--surface0); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
+  .kv .k { font-size: 11px; color: var(--subtext); text-transform: uppercase; }
+  .kv .v { font-size: 13px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="sse-dot" title="Live SSE status"></span>
+    <span>StepGuard</span>
+    <span class="sub" id="sse-label">connecting…</span>
+  </div>
+  <nav id="tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="live">Live Stream <span id="live-count" class="badge b-dim" style="margin-left:4px">0</span></button>
+    <button data-tab="sessions">Sessions &amp; Traces</button>
+    <button data-tab="cache">Cache Inspector</button>
+  </nav>
+  <div class="controls">
+    <div class="pills" id="window-pills">
+      <button data-win="3600">1h</button>
+      <button data-win="21600">6h</button>
+      <button data-win="86400" class="active">24h</button>
+      <button data-win="604800">7d</button>
+      <button data-win="0">All</button>
+    </div>
+    <select id="f-route"><option value="">All routes</option></select>
+    <select id="f-model"><option value="">All models</option></select>
+    <select id="f-client"><option value="">All clients</option></select>
+    <button class="btn" id="btn-refresh">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <!-- OVERVIEW TAB -->
+  <section id="tab-overview" class="tab active">
+    <div class="kpis" id="kpi-grid"></div>
+    <div class="charts">
+      <div class="card">
+        <h3>Checks &amp; Refusals <span class="hint">green = pass · red = refused · yellow = overruled</span></h3>
+        <svg class="chart" id="chart-counts" viewBox="0 0 600 180"></svg>
+      </div>
+      <div class="card">
+        <h3>Check Latency (ms) <span class="hint">blue = p50 · peach = p90</span></h3>
+        <svg class="chart" id="chart-latency" viewBox="0 0 600 180"></svg>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Top Refused Rules <span class="hint">click a rule to inspect its traces</span></h3>
+      <div id="rules-wrap"></div>
+    </div>
+  </section>
+
+  <!-- LIVE STREAM TAB -->
+  <section id="tab-live" class="tab">
+    <div class="card">
+      <div class="toolbar">
+        <strong style="font-size:13.5px">Live Step Checks</strong>
+        <label style="font-size:12px;color:var(--subtext);display:flex;align-items:center;gap:5px;margin-left:10px">
+          <input type="checkbox" id="live-refused-only" /> Refused only
+        </label>
+        <button class="btn" id="live-clear" style="margin-left:auto">Clear feed</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th><th>Status</th><th>Client</th><th>Model</th><th>Session</th>
+              <th class="num">Step</th><th>Calls / Answer</th><th class="num">Check</th><th class="num">Hidden tok</th>
+            </tr>
+          </thead>
+          <tbody id="live-tbody"><tr><td colspan="9" class="empty">Waiting for live checks…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SESSIONS & TRACES TAB -->
+  <section id="tab-sessions" class="tab">
+    <div class="toolbar">
+      <input type="search" id="sess-search" placeholder="Search sessions, prompts, models…" style="min-width:260px" />
+      <input type="search" id="rule-filter" placeholder="Filter traces by rule text…" style="min-width:260px" />
+      <label style="font-size:12.5px;color:var(--subtext);display:flex;align-items:center;gap:5px">
+        <input type="checkbox" id="only-refused" /> Refused only
+      </label>
+      <button class="btn" id="btn-clear-session" style="display:none">Show all traces</button>
+    </div>
+    <div class="split">
+      <div class="card" style="padding:12px">
+        <h3>Sessions <span class="hint" id="sess-count">0</span></h3>
+        <div class="sess-list" id="sess-list"></div>
+      </div>
+      <div class="card" style="padding:14px">
+        <h3 id="trace-heading">Recent Traces <span class="hint" id="trace-count"></span></h3>
+        <div id="trace-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CACHE INSPECTOR TAB -->
+  <section id="tab-cache" class="tab">
+    <div class="card">
+      <div class="toolbar">
+        <input type="search" id="cache-q" placeholder="Search cached rule text or value…" style="min-width:280px" />
+        <select id="cache-kind">
+          <option value="">All kinds</option>
+          <option value="orders">orders</option>
+          <option value="wanted">wanted</option>
+          <option value="intervals">intervals</option>
+          <option value="time">time</option>
+          <option value="first">first</option>
+        </select>
+        <label style="font-size:12.5px;color:var(--subtext);display:flex;align-items:center;gap:5px">
+          <input type="checkbox" id="cache-nonempty" checked /> Non-empty rules only
+        </label>
+        <span id="cache-summary" style="font-size:12px;color:var(--subtext);margin-left:auto"></span>
+        <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
+      </div>
+      <div id="cache-table-wrap"></div>
+    </div>
+  </section>
+</main>
+
+<!-- TRACE DETAIL DRAWER -->
+<div class="drawer-backdrop" id="drawer-bg">
+  <div class="drawer">
+    <div class="drawer-head">
+      <h2 id="drawer-title">Trace Detail</h2>
+      <button class="btn" id="drawer-close">Close</button>
+    </div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<script>
+const state = {
+  tab: "overview",
+  window_s: 86400,
+  route: "",
+  model: "",
+  client: "",
+  session_id: "",
+  rule_query: "",
+  only_refused: false,
+  liveEvents: [],
+};
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtNum = (n) => Number(n || 0).toLocaleString();
+const fmtPct = (v) => v == null ? "—" : (v * 100).toFixed(1) + "%";
+const fmtMs = (ms) => ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms || 0) + "ms";
+const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString([], { hour12: false }) : "";
+const fmtDateTime = (ts) => ts ? new Date(ts * 1000).toLocaleString([], { hour12: false }) : "";
+
+function qs(extra = {}) {
+  const p = new URLSearchParams();
+  p.set("window", String(state.window_s));
+  if (state.route) p.set("route", state.route);
+  if (state.model) p.set("model", state.model);
+  if (state.client) p.set("client", state.client);
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== "" && v !== null && v !== undefined && v !== false) p.set(k, String(v));
+  }
+  return p.toString();
+}
+
+function badgeFor(r) {
+  if (r.error) return `<span class="badge b-err">ERR: ${esc(r.error)}</span>`;
+  if (r.kind === "passthrough") return `<span class="badge b-dim">PASS-THRU</span>`;
+  if (r.broken_count > 0 && r.overruled) return `<span class="badge b-over">OVERRULED</span>`;
+  if (r.broken_count > 0 && r.kind === "answer") return `<span class="badge b-ans">ANSWER HELD</span>`;
+  if (r.broken_count > 0) return `<span class="badge b-ref">REFUSED (${r.broken_count})</span>`;
+  return `<span class="badge b-pass">PASS</span>`;
+}
+
+function callsPreview(r) {
+  if (r.kind === "answer") return `<span class="badge b-ans">ANSWER</span>`;
+  const calls = r.calls || [];
+  if (!calls.length) return `<span style="color:var(--muted)">(no calls)</span>`;
+  return calls.map((c) => `<span class="mono">${esc(c[0])}</span>`).join(", ");
+}
+
+function updateSelect(id, values, label) {
+  const el = document.getElementById(id);
+  const cur = el.value;
+  el.innerHTML = `<option value="">${label}</option>` + values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  if (values.includes(cur)) el.value = cur;
+}
+
+function renderKPIs(s) {
+  const totalTok = s.tokens.main_completion + s.tokens.hidden_retry + s.tokens.classifier_completion;
+  const hiddenPct = totalTok ? ((s.tokens.hidden_retry / totalTok) * 100).toFixed(1) + "%" : "0%";
+  const cards = [
+    { label: "Checked Steps", val: fmtNum(s.checked_steps), sub: `${fmtNum(s.total_requests)} total · ${fmtNum(s.errors)} errors`, color: "var(--blue)" },
+    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} answer holds`, color: s.refusal_rate > 0.3 ? "var(--peach)" : "var(--text)" },
+    { label: "Model Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} overruled of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
+    { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p90 ${fmtMs(s.check_ms.p90)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
+    { label: "KNOWN Cache", val: fmtNum(s.cache.size), sub: `hit rate ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.non_empty)} active rules`, color: "var(--green)" },
+    { label: "Tokens (Main / Hidden / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hidden retry ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
+  ];
+  document.getElementById("kpi-grid").innerHTML = cards.map((c) => `
+    <div class="card">
+      <div class="kpi-label">${c.label}</div>
+      <div class="kpi-val" style="color:${c.color}">${c.val}</div>
+      <div class="kpi-sub">${c.sub}</div>
+    </div>`).join("");
+}
+
+function renderCountChart(series) {
+  const svg = document.getElementById("chart-counts");
+  if (!series || !series.length) {
+    svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="#6c7086" font-size="13">No checks in window</text>`;
+    return;
+  }
+  const W = 600, H = 180, pad = { t: 14, r: 12, b: 24, l: 38 };
+  const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+  const maxY = Math.max(1, ...series.map((b) => b.checks));
+  const bw = iw / series.length;
+  let out = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + (ih * i) / 4;
+    const val = Math.round(maxY * (1 - i / 4));
+    out += `<line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" stroke="#2a2b3d" stroke-width="1"/>`;
+    out += `<text x="${pad.l - 6}" y="${y + 4}" text-anchor="end" fill="#6c7086" font-size="10">${val}</text>`;
+  }
+  series.forEach((b, i) => {
+    const x = pad.l + i * bw + 2;
+    const w = Math.max(2, bw - 4);
+    const passN = Math.max(0, b.checks - b.refused);
+    const refOnly = Math.max(0, b.refused - b.overruled);
+    const overN = b.overruled || 0;
+    let yCur = pad.t + ih;
+    for (const [n, col] of [[passN, "#a6e3a1"], [refOnly, "#f38ba8"], [overN, "#f9e2af"]]) {
+      if (!n) continue;
+      const h = (n / maxY) * ih;
+      yCur -= h;
+      out += `<rect x="${x}" y="${yCur}" width="${w}" height="${Math.max(1, h)}" rx="1.5" fill="${col}" opacity="0.88"><title>${fmtTime(b.ts)}: ${b.checks} checks, ${b.refused} refused, ${overN} overruled</title></rect>`;
+    }
+    if (i % 6 === 0 || i === series.length - 1) {
+      out += `<text x="${x + w / 2}" y="${H - 6}" text-anchor="middle" fill="#6c7086" font-size="10">${fmtTime(b.ts).slice(0, 5)}</text>`;
+    }
+  });
+  svg.innerHTML = out;
+}
+
+function renderLatencyChart(series) {
+  const svg = document.getElementById("chart-latency");
+  const hasAny = series && series.some((b) => b.p50_ms > 0 || b.p90_ms > 0);
+  if (!hasAny) {
+    svg.innerHTML = `<text x="300" y="95" text-anchor="middle" fill="#6c7086" font-size="13">No latency samples in window</text>`;
+    return;
+  }
+  const W = 600, H = 180, pad = { t: 14, r: 12, b: 24, l: 46 };
+  const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+  const maxY = Math.max(100, ...series.map((b) => Math.max(b.p50_ms || 0, b.p90_ms || 0)));
+  const stepX = iw / Math.max(1, series.length - 1);
+  let out = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + (ih * i) / 4;
+    const val = Math.round(maxY * (1 - i / 4));
+    out += `<line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" stroke="#2a2b3d" stroke-width="1"/>`;
+    out += `<text x="${pad.l - 6}" y="${y + 4}" text-anchor="end" fill="#6c7086" font-size="10">${fmtMs(val)}</text>`;
+  }
+  const pathFor = (key, color) => {
+    const pts = series.map((b, i) => [pad.l + i * stepX, pad.t + ih - ((b[key] || 0) / maxY) * ih, b[key] || 0, b.ts]).filter((p) => p[2] > 0);
+    if (!pts.length) return "";
+    const d = pts.map((p, idx) => `${idx ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+    const dots = pts.map((p) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.6" fill="${color}"><title>${fmtTime(p[3])}: ${key}=${fmtMs(p[2])}</title></circle>`).join("");
+    return `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" />${dots}`;
+  };
+  out += pathFor("p90_ms", "#fab387");
+  out += pathFor("p50_ms", "#89b4fa");
+  series.forEach((b, i) => {
+    if (i % 6 === 0 || i === series.length - 1) {
+      out += `<text x="${pad.l + i * stepX}" y="${H - 6}" text-anchor="middle" fill="#6c7086" font-size="10">${fmtTime(b.ts).slice(0, 5)}</text>`;
+    }
+  });
+  svg.innerHTML = out;
+}
+
+function renderTopRules(rules) {
+  const wrap = document.getElementById("rules-wrap");
+  if (!rules.length) {
+    wrap.innerHTML = `<div class="empty">No refusals in this window.</div>`;
+    return;
+  }
+  wrap.innerHTML = `<div style="overflow-x:auto"><table>
+    <thead><tr><th>Instruction Line</th><th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num">Hidden Tok</th></tr></thead>
+    <tbody>${rules.map((r) => `
+      <tr class="clickable" data-rule="${esc(r.rule.slice(0, 80))}">
+        <td class="mono" style="max-width:680px;word-break:break-word">${esc(r.rule)}</td>
+        <td class="num"><strong>${r.fires}</strong></td>
+        <td class="num" style="color:var(--green)">${r.obeyed}</td>
+        <td class="num" style="color:var(--yellow)">${r.overruled}</td>
+        <td class="num">${fmtPct(r.overrule_rate)}</td>
+        <td class="num">${fmtMs(r.avg_check_ms)}</td>
+        <td class="num">${fmtNum(r.hidden_tokens)}</td>
+      </tr>`).join("")}
+    </tbody></table></div>`;
+  wrap.querySelectorAll("tr[data-rule]").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      state.rule_query = tr.dataset.rule;
+      state.only_refused = true;
+      state.session_id = "";
+      document.getElementById("rule-filter").value = state.rule_query;
+      document.getElementById("only-refused").checked = true;
+      switchTab("sessions");
+    });
+  });
+}
+
+async function loadOverview() {
+  const [sumRes, rulesRes] = await Promise.all([
+    fetch(`/api/summary?${qs()}`),
+    fetch(`/api/rules?${qs({ limit: 25 })}`),
+  ]);
+  const s = await sumRes.json();
+  const { rules } = await rulesRes.json();
+  updateSelect("f-route", s.facets.routes, "All routes");
+  updateSelect("f-model", s.facets.models, "All models");
+  updateSelect("f-client", s.facets.clients, "All clients");
+  renderKPIs(s);
+  renderCountChart(s.series);
+  renderLatencyChart(s.series);
+  renderTopRules(rules);
+}
+
+async function loadSessionsAndTraces() {
+  const search = document.getElementById("sess-search").value.trim();
+  const [sessRes, traceRes] = await Promise.all([
+    fetch(`/api/sessions?${qs({ search, limit: 60 })}`),
+    fetch(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, limit: 120 })}`),
+  ]);
+  const { sessions } = await sessRes.json();
+  const { traces } = await traceRes.json();
+
+  document.getElementById("sess-count").textContent = `${sessions.length} shown`;
+  const sl = document.getElementById("sess-list");
+  if (!sessions.length) {
+    sl.innerHTML = `<div class="empty">No sessions in window.</div>`;
+  } else {
+    sl.innerHTML = sessions.map((s) => `
+      <div class="sess-item ${s.session_id === state.session_id ? "active" : ""}" data-sid="${esc(s.session_id)}">
+        <div class="sess-title" title="${esc(s.session_label)}">${esc(s.session_label || s.session_id)}</div>
+        <div class="sess-meta">
+          <span class="mono">${esc(s.model)}</span>
+          <span>${esc(s.client || "—")}</span>
+          <span>${s.checks} steps</span>
+          ${s.refused ? `<span class="badge b-ref">${s.refused} ref</span>` : `<span class="badge b-pass">clean</span>`}
+          ${s.overruled ? `<span class="badge b-over">${s.overruled} ovr</span>` : ""}
+          <span>${s.duration_s}s</span>
+        </div>
+      </div>`).join("");
+    sl.querySelectorAll(".sess-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.session_id = el.dataset.sid === state.session_id ? "" : el.dataset.sid;
+        document.getElementById("btn-clear-session").style.display = state.session_id ? "" : "none";
+        loadSessionsAndTraces();
+      });
+    });
+  }
+
+  document.getElementById("trace-heading").innerHTML = `${state.session_id ? "Session Timeline" : "Recent Traces"} <span class="hint">${traces.length} records</span>`;
+  const tl = document.getElementById("trace-list");
+  if (!traces.length) {
+    tl.innerHTML = `<div class="empty">No matching traces.</div>`;
+    return;
+  }
+  const ordered = state.session_id ? [...traces].reverse() : traces;
+  tl.innerHTML = ordered.map((t) => {
+    const cls = t.broken_count > 0 ? (t.overruled ? "overruled" : "refused") : "passed";
+    const rulesHtml = (t.broken_lines || []).map((line) => {
+      const reason = (t.reasons || {})[line];
+      return `<div class="rule-hit"><div class="mono">${esc(line)}</div>${reason ? `<div class="why">Reason: ${esc(reason)}</div>` : ""}</div>`;
+    }).join("");
+    const callsHtml = (t.calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
+    const secondHtml = (t.second_calls || []).map((c) => `${c[0]}(${c[1]})`).join("\n");
+    return `
+      <div class="step-card ${cls}">
+        <div class="step-head">
+          ${badgeFor(t)}
+          <strong>Step ${t.step_num}</strong>
+          <span class="mono" style="color:var(--blue)">${esc(t.model)}</span>
+          <span style="color:var(--subtext)">${esc(t.client || "—")} · ${esc(t.api)}${t.stream ? " stream" : ""}</span>
+          <span class="right">${fmtTime(t.created_at)} · check ${fmtMs(t.check_ms)} · total ${fmtMs(t.total_ms)}${t.hidden_retry_tokens ? ` · +${fmtNum(t.hidden_retry_tokens)} hidden tok` : ""}</span>
+          <button class="btn" style="padding:2px 8px;font-size:11px" onclick="openTrace(${t.id})">Inspect</button>
+        </div>
+        ${callsHtml ? `<div class="codebox">${esc(callsHtml.slice(0, 600))}</div>` : ""}
+        ${t.answer_preview ? `<div class="codebox">${esc(t.answer_preview.slice(0, 400))}</div>` : ""}
+        ${rulesHtml}
+        ${secondHtml ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement calls:</div><div class="codebox">${esc(secondHtml.slice(0, 500))}</div>` : ""}
+        ${t.second_text_preview ? `<div style="font-size:11.5px;color:var(--green);margin-top:6px">Replacement answer:</div><div class="codebox">${esc(t.second_text_preview.slice(0, 400))}</div>` : ""}
+      </div>`;
+  }).join("");
+}
+
+async function loadCache() {
+  const q = document.getElementById("cache-q").value.trim();
+  const kind = document.getElementById("cache-kind").value;
+  const nonEmpty = document.getElementById("cache-nonempty").checked ? 1 : 0;
+  const res = await fetch(`/api/cache?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&non_empty=${nonEmpty}&limit=150`);
+  const data = await res.json();
+  const st = data.stats;
+  document.getElementById("cache-summary").textContent =
+    `${fmtNum(st.size)} / ${fmtNum(st.capacity)} entries · ${fmtNum(st.non_empty)} active rules · hit rate ${fmtPct(st.hit_rate)}`;
+  const wrap = document.getElementById("cache-table-wrap");
+  if (!data.entries.length) {
+    wrap.innerHTML = `<div class="empty">No cached entries match.</div>`;
+    return;
+  }
+  wrap.innerHTML = `<div style="overflow-x:auto"><table>
+    <thead><tr><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th></th></tr></thead>
+    <tbody>${data.entries.map((e) => `
+      <tr>
+        <td><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
+        <td class="mono" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
+        <td class="mono" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
+        <td class="num"><button class="btn danger" style="padding:2px 8px;font-size:11px" onclick="invalidateKey('${esc(e.key)}')">Invalidate</button></td>
+      </tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+async function invalidateKey(key) {
+  await fetch(`/api/cache/${encodeURIComponent(key)}`, { method: "DELETE" });
+  loadCache();
+}
+
+async function openTrace(id) {
+  const res = await fetch(`/api/traces/${id}`);
+  if (!res.ok) return;
+  const t = await res.json();
+  document.getElementById("drawer-title").textContent = `Trace #${t.id} — Step ${t.step_num}`;
+  document.getElementById("drawer-body").innerHTML = `
+    <div style="margin-bottom:10px">${badgeFor(t)} <span class="mono" style="margin-left:8px;color:var(--subtext)">${esc(fmtDateTime(t.created_at))}</span></div>
+    <div class="kv">
+      <div><div class="k">Model</div><div class="v mono">${esc(t.model)}</div></div>
+      <div><div class="k">Route / API</div><div class="v">${esc(t.route)} · ${esc(t.api)}${t.stream ? " SSE" : ""}</div></div>
+      <div><div class="k">Check / Total</div><div class="v">${fmtMs(t.check_ms)} / ${fmtMs(t.total_ms)}</div></div>
+      <div><div class="k">Classifier</div><div class="v">${t.classifier_calls} calls · ${fmtNum(t.classifier_prompt_tokens + t.classifier_completion_tokens)} tok</div></div>
+      <div><div class="k">Main / Hidden Tok</div><div class="v">${fmtNum(t.main_completion_tokens)} / +${fmtNum(t.hidden_retry_tokens)}</div></div>
+      <div><div class="k">KNOWN Cache</div><div class="v">${t.known_hits} hits / ${t.known_misses} misses</div></div>
+    </div>
+    <div style="font-size:12px;color:var(--subtext);margin-bottom:8px">Session: <span class="mono">${esc(t.session_label)}</span></div>
+    ${t.calls && t.calls.length ? `<h4>Proposed Calls</h4><div class="codebox">${esc(JSON.stringify(t.calls, null, 2))}</div>` : ""}
+    ${t.answer_preview ? `<h4>Held Answer</h4><div class="codebox">${esc(t.answer_preview)}</div>` : ""}
+    ${t.broken_lines && t.broken_lines.length ? `<h4>Broken Instructions</h4>` + t.broken_lines.map((l) => `<div class="rule-hit"><div class="mono">${esc(l)}</div>${(t.reasons || {})[l] ? `<div class="why">Reason: ${esc(t.reasons[l])}</div>` : ""}</div>`).join("") : ""}
+    ${t.why && t.why.length ? `<h4>Classifier Verdicts (raw why)</h4><div class="codebox">${esc(JSON.stringify(t.why, null, 2))}</div>` : ""}
+    ${t.second_calls ? `<h4>Replacement Calls</h4><div class="codebox">${esc(JSON.stringify(t.second_calls, null, 2))}</div>` : ""}
+    ${t.second_text_preview ? `<h4>Replacement Answer</h4><div class="codebox">${esc(t.second_text_preview)}</div>` : ""}
+    ${t.error ? `<h4>Error</h4><div class="codebox" style="color:var(--red)">${esc(t.error)}</div>` : ""}
+  `;
+  document.getElementById("drawer-bg").classList.add("open");
+}
+
+function renderLiveTable() {
+  const onlyRef = document.getElementById("live-refused-only").checked;
+  const rows = state.liveEvents.filter((e) => !onlyRef || e.broken_count > 0);
+  document.getElementById("live-count").textContent = String(state.liveEvents.length);
+  const tb = document.getElementById("live-tbody");
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td colspan="9" class="empty">Waiting for live checks…</td></tr>`;
+    return;
+  }
+  tb.innerHTML = rows.slice(0, 150).map((r) => `
+    <tr class="clickable" onclick="openTrace(${r.id})">
+      <td class="mono">${fmtTime(r.created_at)}</td>
+      <td>${badgeFor(r)}</td>
+      <td>${esc(r.client || "—")}</td>
+      <td class="mono">${esc(r.model)}</td>
+      <td class="trunc" title="${esc(r.session_label)}">${esc(r.session_label)}</td>
+      <td class="num">${r.step_num}</td>
+      <td>${callsPreview(r)}</td>
+      <td class="num">${fmtMs(r.check_ms)}</td>
+      <td class="num">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
+    </tr>`).join("");
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("active", s.id === `tab-${tab}`));
+  refreshActive();
+}
+
+function refreshActive() {
+  if (state.tab === "overview") loadOverview();
+  else if (state.tab === "sessions") loadSessionsAndTraces();
+  else if (state.tab === "cache") loadCache();
+  else if (state.tab === "live") renderLiveTable();
+}
+
+function connectSSE() {
+  const dot = document.getElementById("sse-dot");
+  const lbl = document.getElementById("sse-label");
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { dot.classList.add("live"); lbl.textContent = "live"; };
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "trace") {
+        state.liveEvents.unshift(msg);
+        if (state.liveEvents.length > 250) state.liveEvents.pop();
+        renderLiveTable();
+        if (state.tab === "overview") loadOverview();
+        else if (state.tab === "sessions") loadSessionsAndTraces();
+      }
+    } catch {}
+  };
+  es.onerror = () => { dot.classList.remove("live"); lbl.textContent = "reconnecting…"; };
+}
+
+document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+document.querySelectorAll("#window-pills button").forEach((b) => {
+  b.addEventListener("click", () => {
+    state.window_s = Number(b.dataset.win);
+    document.querySelectorAll("#window-pills button").forEach((x) => x.classList.toggle("active", x === b));
+    refreshActive();
+  });
+});
+for (const [id, key] of [["f-route", "route"], ["f-model", "model"], ["f-client", "client"]]) {
+  document.getElementById(id).addEventListener("change", (e) => { state[key] = e.target.value; refreshActive(); });
+}
+document.getElementById("btn-refresh").addEventListener("click", refreshActive);
+document.getElementById("live-refused-only").addEventListener("change", renderLiveTable);
+document.getElementById("live-clear").addEventListener("click", () => { state.liveEvents = []; renderLiveTable(); });
+document.getElementById("sess-search").addEventListener("input", () => { if (state.tab === "sessions") loadSessionsAndTraces(); });
+document.getElementById("rule-filter").addEventListener("input", (e) => { state.rule_query = e.target.value.trim(); if (state.tab === "sessions") loadSessionsAndTraces(); });
+document.getElementById("only-refused").addEventListener("change", (e) => { state.only_refused = e.target.checked; loadSessionsAndTraces(); });
+document.getElementById("btn-clear-session").addEventListener("click", () => {
+  state.session_id = "";
+  document.getElementById("btn-clear-session").style.display = "none";
+  loadSessionsAndTraces();
+});
+document.getElementById("cache-q").addEventListener("input", loadCache);
+document.getElementById("cache-kind").addEventListener("change", loadCache);
+document.getElementById("cache-nonempty").addEventListener("change", loadCache);
+document.getElementById("btn-cache-clear").addEventListener("click", async () => {
+  if (!confirm("Clear all cached KNOWN rule classifications? Next steps will re-classify once.")) return;
+  await fetch("/api/cache", { method: "DELETE" });
+  loadCache();
+});
+document.getElementById("drawer-close").addEventListener("click", () => document.getElementById("drawer-bg").classList.remove("open"));
+document.getElementById("drawer-bg").addEventListener("click", (e) => { if (e.target.id === "drawer-bg") e.target.classList.remove("open"); });
+
+// Preload recent traces into the live feed on page load so it isn't empty on refresh.
+fetch("/api/traces?window=86400&limit=40").then((r) => r.json()).then((d) => {
+  if (d.traces && d.traces.length) {
+    state.liveEvents = d.traces;
+    renderLiveTable();
+  }
+}).catch(() => {});
+
+loadOverview();
+connectSSE();
+</script>
+</body>
+</html>
