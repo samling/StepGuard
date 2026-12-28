@@ -1,22 +1,22 @@
 """Source isolation from transcript extraction through the shared admin database."""
 
-from collections import OrderedDict
 import json
 import logging
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from collections import OrderedDict
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from stepguard import helpers, step_check as sc
+from stepguard import helpers
+from stepguard import step_check as sc
 from stepguard.admin import create_admin_app
 from stepguard.config import AppConfig
 from stepguard.storage import Storage, stable_digest
 from stepguard.workflow_policy import WorkflowPolicy
-
 
 LINE = "Use read instead of bash."
 GUIDE = "Read references/guide.md before finishing."
@@ -28,7 +28,7 @@ def transcript(version="A", session="one"):
         f"<location>/skills/{name}/SKILL.md</location></skill>"
         for name in ("alpha", "beta")
     )
-    messages = [
+    messages: list[dict] = [
         {"role": "system", "content": f"<available_skills>{catalog}</available_skills>"},
         {"role": "system", "content": LINE},
         {"role": "developer", "content": LINE},
@@ -113,15 +113,16 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again.known_hits, 9)
         edited = self.checker(version="B", session="two")
         await edited.read(sc.WANTED)
-        # Both lines of alpha, its two references and the new user's line.
-        self.assertEqual(edited.known_misses, 5)
+        # Unchanged line text keeps its line-level key across session and guide-version changes.
+        self.assertEqual(edited.known_misses, 0)
+        self.assertEqual(edited.known_hits, 9)
         self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="beta")), 2)
-        self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 8)
-        self.assertEqual(len(self.proxy.known.search(kind="wanted", source_type="user")), 2)
+        self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 4)
+        self.assertEqual(len(self.proxy.known.search(kind="wanted", source_type="user")), 1)
 
     async def test_duplicate_line_attribution_and_guide_file_isolation(self):
         checker = self.checker()
-        self.violated_id = next(i for i, (s, line) in enumerate(zip(checker.sources, checker.rules), 1)
+        self.violated_id = next(i for i, (s, line) in enumerate(zip(checker.sources, checker.rules, strict=True), 1)
                                 if s.skill == "beta" and line == LINE)
         step = sc.Step(calls={0: {"name": "bash", "arguments": "{}", "id": "call"}})
         self.assertEqual(await checker.broken(step), [LINE])
@@ -132,7 +133,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.checker().overdue("Done"), [])
         self.assertEqual(await self.checker(session="two").overdue("Done"), [GUIDE])
 
-    async def test_classifications_follow_the_source_when_prompt_or_reference_changes(self):
+    async def test_line_classifications_reuse_unchanged_text_and_follow_changes(self):
         first = self.checker()
 
         async def classify_source(prompt, body, source):
@@ -143,17 +144,31 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         first.classify_source = classify_source
         await first.read(sc.WANTED)
         edited = self.checker()
-        # Changing only ignored headings still changes the source digest.
+        # Changing only ignored headings keeps the same line-level cache entries.
         edited.data["messages"][1]["content"] += "\n# Different context"
         edited.data["messages"][9]["content"] += "\n# Revised guide"
         edited.context()
         await edited.read(sc.WANTED)
-        self.assertEqual(edited.known_misses, 3)  # system, developer and one reference
-        self.assertEqual(edited.known_hits, 6)
+        self.assertEqual(edited.known_misses, 0)
+        self.assertEqual(edited.known_hits, 9)
         wanted = edited.known(sc.WANTED)
         self.assertEqual(len(wanted), 1)
         i = wanted[0]["id"] - 1
         self.assertEqual((edited.rules[i], edited.sources[i].skill), (LINE, "beta"))
+
+        changed = self.checker()
+        changed.data["messages"][1]["content"] = "Use read_file instead of bash."
+        changed.context()
+        await changed.read(sc.WANTED)
+        self.assertEqual(changed.known_misses, 1)
+        self.assertEqual(changed.known_hits, 8)
+
+        tools = self.checker()
+        tools.data["tools"].append({"type": "function", "function": {"name": "grep"}})
+        tools.context()
+        await tools.read(sc.WANTED)
+        self.assertEqual(tools.known_misses, 9)
+        self.assertEqual(tools.known_hits, 0)
 
     async def test_inline_skill_retains_user_authority(self):
         checker = self.checker()
@@ -170,7 +185,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
                 f'<skill_content name="beta">{LINE}</skill_content>\nInspect the file.')
         checker = sc.StepCheck({"input": body, "tools": []}, True, self.policy, self.classify)
         checker.context()
-        self.assertEqual([s.skill for s, line in zip(checker.sources, checker.rules) if line == LINE],
+        self.assertEqual([s.skill for s, line in zip(checker.sources, checker.rules, strict=True) if line == LINE],
                          ["alpha", "beta"])
         self.assertEqual(checker.guides[0][0].source_path, "/skills/alpha/SKILL.md")
         self.assertTrue(all(s.role == "user" for s in checker.sources))
@@ -226,15 +241,15 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             query = "?skill=alpha&source_type=reference"
             data = (await client.get("/api/cache" + query)).json()
             self.assertEqual(data["skills"], ["alpha", "beta"])
-            self.assertEqual(len(data["entries"]), 4)
+            self.assertEqual(len(data["entries"]), 2)
             used = [e for e in data["entries"] if e["last_used"]]
-            self.assertEqual([e["hits"] for e in used], [1, 1])
+            self.assertEqual([e["hits"] for e in used], [2, 2])
             self.assertTrue(all(e["source_path"].startswith("/skills/alpha/") for e in used))
             exported = (await client.get("/api/export/cache.json" + query)).json()
             self.assertEqual(exported["cache"], data["entries"])
             self.assertEqual((await client.delete("/api/cache/skill?skill=")).status_code, 400)
             result = (await client.delete("/api/cache/skill?skill=alpha")).json()
-            self.assertEqual(result["cleared"], 8)
+            self.assertEqual(result["cleared"], 4)
         self.assertTrue(self.proxy.sync_known())
         self.assertTrue(all(e["key"] not in self.proxy.known for e in data["entries"]))
         self.assertEqual(self.proxy.known.skills(), ["beta"])
@@ -251,6 +266,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://admin") as client:
             self.assertEqual((await client.get("/api/cache")).json()["skills"], [])
             catalog = {"source_type": "catalog", "skill": "canvas-design"}
+            tid = 0
             for _ in range(2):
                 tid = self.proxy.record_trace({"broken_lines": [LINE], "rule_sources": {LINE: [catalog]}})
             result = (await client.get("/api/cache?skill=canvas-design&non_empty=1")).json()

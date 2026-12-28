@@ -214,6 +214,8 @@ If StepGuard misreads an instruction, select **Invalidate** on that row. If the 
 
 **Current sources** hides legacy entries by default. StepGuard never uses legacy results for checks or reclassifies them in place. If the instruction appears again, StepGuard uses its source to look up or create a separate result. To free space, select **Legacy (inactive)** and **All skills**, then **Remove all legacy entries**. This optional cleanup removes legacy cache labels too. It keeps current entries, traces and trace labels.
 
+A cache-key version change makes older entries unreachable without affecting enforcement. After deployment, clear the cache once through **Clear cache** or `DELETE /api/cache` to remove them; checks rebuild as traffic arrives, and traces and trace labels are preserved.
+
 <details>
 <summary>What makes a cache entry distinct?</summary>
 
@@ -221,12 +223,14 @@ StepGuard checks only instructions in the current request. The cache saves the c
 
 | Source | What identifies it |
 | --- | --- |
-| System or developer | The role, initial prompt, and message content |
-| Skill | The skill name, instruction role, location when available, and guide content |
-| Reference file | The parent skill, guide version, file path, and file content |
-| User | The user messages through that turn, plus `metadata.session_id` or `session_id` and `user` when available |
+| System or developer | The role and message content |
+| Skill | The skill name, instruction role, location when available, and guide content for whole-guide results |
+| Reference file | The parent skill, file path, and file content for whole-guide results |
+| User | The user role and message content |
 
-Supply a session ID to distinguish otherwise identical conversations. A guide that a user includes directly retains the user’s authority.
+Single-line rule questions (`intervals`, `wanted`, `orders`, and `time`) use the source identity, the tool list, and the line text. Unchanged lines keep their cached result when an unrelated part of a guide, prompt, or session changes. Changing the line text or the tool list creates a new entry. Whole-guide `first` results and trace source IDs still use the source content version.
+
+Supply a session ID to keep task state, overrides, and returned-file tracking separate between otherwise identical conversations. A guide that a user includes directly retains the user’s authority.
 
 </details>
 
@@ -337,7 +341,7 @@ To restart only the console, run `docker compose restart stepguard-admin`.
 | What if the classifier rejects a JSON schema? | With `structured: auto`, StepGuard tries `json_object` next. It can then request JSON without a format setting. |
 | Why did a shell search pass? | For rules that prefer a grep tool, StepGuard allows shell searches with `rg` or `ripgrep`. |
 | Can I reduce the number of rules the classifier reads? | An optional reranker scores skills and lines for relevance. Set `reranker.url` to enable it. |
-| How long does StepGuard keep data? | `trace_retention_days` and `max_traces` limit trace history. `known_cache_capacity` limits the number of cached results. |
+| How long does StepGuard keep data? | `trace_retention_days` and `max_traces` limit trace history. Unused zero-hit cache entries older than `trace_retention_days` are pruned with trace pruning. `known_cache_capacity` limits the number of cached results. |
 
 ### Skip checks for one request
 

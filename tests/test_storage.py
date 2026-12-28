@@ -1,6 +1,5 @@
 """Tests for unified SQLite WAL storage: KnownCache, trace recording, rollups, pruning, EventBus, Prometheus."""
 
-import asyncio
 import json
 import os
 import tempfile
@@ -58,6 +57,52 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             st3.known.clear()
             self.assertEqual(len(st3.known), 0)
             st3.close()
+
+    def test_prune_unused_cache_entries_bumps_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.sqlite3")
+            st = Storage(db, trace_retention_days=7)
+            self.addCleanup(st.close)
+            now = time.time()
+            old = now - 8 * 86400
+            k_old = stable_digest("prune", "old")
+            k_used = stable_digest("prune", "used")
+            k_fresh = stable_digest("prune", "fresh")
+            for key in (k_old, k_used, k_fresh):
+                st.known.set_with_meta(key, [], kind="wanted", preview=key)
+            conn = st._conn
+            assert conn is not None
+            conn.execute("UPDATE known_cache SET touched=?, hits=0 WHERE key=?", (old, k_old))
+            conn.execute("UPDATE known_cache SET touched=?, hits=1 WHERE key=?", (old, k_used))
+            conn.execute("UPDATE known_cache SET touched=? WHERE key=?", (now, k_fresh))
+            conn.commit()
+            revision = st._read_cache_revision()
+
+            st.prune()
+
+            self.assertGreater(st._read_cache_revision(), revision)
+            self.assertFalse(st.known.has_quiet(k_old))
+            self.assertTrue(st.known.has_quiet(k_used))
+            self.assertTrue(st.known.has_quiet(k_fresh))
+            reopened = Storage(db, trace_retention_days=7)
+            self.addCleanup(reopened.close)
+            self.assertFalse(reopened.known.has_quiet(k_old))
+            self.assertTrue(reopened.known.has_quiet(k_used))
+
+    def test_lookup_keys_updates_many_hit_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Storage(os.path.join(tmp, "state.sqlite3"))
+            self.addCleanup(st.close)
+            keys = [stable_digest("many", i) for i in range(450)]
+            for index, key in enumerate(keys):
+                st.known.set_with_meta(key, [], kind="wanted", preview=str(index))
+
+            self.assertEqual(st.known.lookup_keys(keys), set(keys))
+            entries = st.known.search(limit=5000)
+            self.assertEqual(len(entries), len(keys))
+            self.assertTrue(all(e["hits"] == 1 and e["last_used"] for e in entries))
+            self.assertEqual(st.known.lookup_keys(keys), set(keys))
+            self.assertTrue(all(e["hits"] == 2 for e in st.known.search(limit=5000)))
 
     def test_traces_summary_sessions_top_rules_prune_and_prometheus(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +199,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
 
             # Detail lookup
             detail = st.get_trace(id1)
+            assert detail is not None
             self.assertEqual(detail["id"], id1)
             self.assertEqual(detail["broken_lines"], ["Use read instead of cat."])
             self.assertTrue(detail["stream"])
@@ -283,6 +329,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             st = Storage(db)
             tid = st.record_trace({"session_id": "s", "session_label": "S", "route": "r", "model": "m", "finish_reason": "length"})
             row = st.get_trace(tid)
+            assert row is not None
             self.assertEqual(row["finish_reason"], "length")
             st.close()
 

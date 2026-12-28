@@ -6,7 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from stepguard import helpers, instruction_adherence as ia, reranker, step_check, workflow_checks
+from stepguard import helpers, reranker, step_check, workflow_checks
+from stepguard import instruction_adherence as ia
 from stepguard.storage import Storage
 
 
@@ -70,16 +71,21 @@ class CoreUnitTests(unittest.IsolatedAsyncioTestCase):
         skills = {f"s{i}": f"desc {i}" for i in range(6)}
         scorer = AsyncMock(return_value=[0.1 * i for i in range(6)])
         kept = await reranker.shortlist_skills("task", skills, top_k=2, min_score=0.0, scorer=scorer)
+        self.assertIsNotNone(kept)
+        assert kept is not None
         self.assertEqual(list(kept.keys()), ["s5", "s4"])
         abstained = await reranker.shortlist_skills("chat", skills, top_k=2, min_score=0.9, scorer=scorer)
         self.assertEqual(abstained, {})
 
-        kept_lines, dropped = await reranker.triage_lines(
+        triaged = await reranker.triage_lines(
             "orders",
             ["Rule A", "Fluff 1", "Rule B", "Fluff 2", "Fluff 3"],
             min_score=0.2,
             scorer=AsyncMock(return_value=[0.8, 0.05, 0.6, 0.02, 0.01]),
         )
+        self.assertIsNotNone(triaged)
+        assert triaged is not None
+        kept_lines, dropped = triaged
         self.assertEqual(kept_lines, ["Rule A", "Rule B"])
         self.assertEqual(dropped, ["Fluff 1", "Fluff 2", "Fluff 3"])
 
@@ -114,6 +120,16 @@ name: sample
 
     def test_step_check_helpers_and_bind_storage(self):
         self.assertEqual(step_check.strip_summary("<context_summary>old plan</context_summary>\nNew ask"), "New ask")
+        self.assertEqual(
+            step_check.strip_summary("The following is a summary and serialized record of earlier conversation.\nold"),
+            "",
+        )
+        self.assertEqual(
+            step_check.strip_serialized_history(
+                "Keep this.\n[Assistant tool call]: edit(...)\n[Tool result]: ok\nUse [Tool result]: inline"
+            ),
+            "Keep this.\nUse [Tool result]: inline",
+        )
         self.assertEqual(step_check._result_summary("read", "a\nb\nc\n"), "ok (3 lines)")
         self.assertEqual(step_check._result_summary("read", "showing lines 1-50 of 200"), "ok (lines 1-50 of 200)")
         self.assertEqual(
@@ -133,6 +149,20 @@ name: sample
             self.assertEqual(st.known.get("k1"), [1])
         finally:
             st.close()
+
+    def test_serialized_history_lines_are_not_rules(self):
+        policy = SimpleNamespace(text=helpers.extract_text, catalog=helpers.extract_catalog_skills,
+                                 strip_catalogs=lambda t: t)
+        data = {
+            "messages": [{
+                "role": "user",
+                "content": "[Assistant tool call]: edit(...)\n[Tool result]: ok\nKeep this rule.",
+            }],
+            "tools": [],
+        }
+        checker = step_check.StepCheck(data, False, policy, AsyncMock(return_value="{}"))
+        checker.context()
+        self.assertEqual(checker.rules, ["Keep this rule."])
 
     async def test_rg_via_shell_is_allowed_when_rule_wants_grep(self):
         st = Storage(":memory:")

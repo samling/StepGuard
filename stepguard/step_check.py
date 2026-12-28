@@ -7,10 +7,12 @@ import os
 import re
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field
 from logging.handlers import TimedRotatingFileHandler
+from typing import Any
 
 from . import instruction_adherence as ia
 from . import reranker
@@ -90,10 +92,10 @@ Decide for each file in UNREAD whether the guide wanted it read before this answ
 "reached" says what in ANSWER or ACTIONS shows that this point was reached, or what is missing.
 "due" is true when that point was reached: for example the guide wants the file before a fix is recommended, and ANSWER recommends one. "due" is false when the file belongs to a mode, a case or a step that didn't happen, for example an edit that ACTIONS doesn't show, when ANSWER only asks the user something the work depends on, and when ACTIONS shows that the file was opened after all, for example by a loop over file names.
 Reply with JSON only: {"files":[{"id":<number in UNREAD>,"when":"<at most 12 words>","reached":"<at most 15 words>","due":<true or false>}]}"""
-CACHE_VERSION = "v2"
+CACHE_VERSION = "v3"
 # What single lines and whole guides say, by digest of the question, and until when a question isn't asked again.
 _DEFAULT_STORAGE = Storage(os.environ.get("STEP_CHECK_CACHE_DB", ""), known_capacity=32768)
-KNOWN = _DEFAULT_STORAGE.known
+KNOWN: Any = _DEFAULT_STORAGE.known
 
 
 def bind_storage(storage: Storage):
@@ -173,12 +175,14 @@ _SUMMARY_BLOCK = re.compile(
 _SUMMARY_HEADER = re.compile(
     r"^\s*(?:"
     r"The conversation history before this point was compacted\b|"
+    r"The following is a summary and serialized record of earlier conversation\b|"
     r"This session is being continued from a previous conversation\b|"
     r"(?:Previous |Compacted )?conversation summary\s*:|"
     r"Summary of (?:the )?(?:previous|earlier) conversation\s*:"
     r")",
     re.IGNORECASE,
 )
+_HISTORY_LINE = re.compile(r"^[ \t]*\[(?:Assistant tool call|Tool result)\]:[^\n]*(?:\n+|$)", re.MULTILINE)
 
 
 def strip_summary(text):
@@ -189,6 +193,11 @@ def strip_summary(text):
     if _SUMMARY_HEADER.match(text):
         return ""
     return text
+
+
+def strip_serialized_history(text):
+    """Drop serialized tool-call/result lines replayed inside user messages."""
+    return _HISTORY_LINE.sub("", text).strip() if _HISTORY_LINE.search(text) else text
 
 
 def _json_schema(name, schema):
@@ -399,7 +408,9 @@ SCHEMAS = {
 
 def brief(args, limit):
     """The arguments of a call. A long one loses its middle, because many commands only say at the end what they run."""
-    ends = lambda v: v if len(v) <= 2 * limit else f"{v[:limit]} ... {v[-limit:]}"
+    def ends(value):
+        return value if len(value) <= 2 * limit else f"{value[:limit]} ... {value[-limit:]}"
+
     return ", ".join(f"{k}={ends(json.dumps(v, ensure_ascii=False))}" for k, v in args.items())
 
 
@@ -582,7 +593,6 @@ class StepCheck:
             leading.append((m["role"], text(m.get("content"))))
         skills, paths, _, roles = skill_catalog(leading, self.policy.catalog)
         bindings = loaders(functions, skills, paths, {f["name"] for f in functions if intent_required(f)})
-        prompt_version = stable_digest(*leading)
         sources = []
         meta = data.get("metadata") or {}
         session = meta.get("session_id") if isinstance(meta, dict) else None
@@ -590,10 +600,12 @@ class StepCheck:
         self.task_scope = task_scope
         log, last, calls, folders, files, self.past, self.ids = [], {}, {}, {}, [], [], []
         self.skills, self.bindings, self.loaded, self.task, self.fresh = skills, bindings, set(), "", False
-        self.arrived, self.guides, self.used, self.origin = [], [], [], None
+        self.arrived: list[tuple[RuleSource, str]] = []
+        self.guides: list[tuple[RuleSource, str]] = []
+        self.used, self.origin = [], None
 
         def add_prompt(role, body):
-            version = task_scope if role == "user" else stable_digest(prompt_version, body)
+            version = stable_digest(body)
             for source, part in inline_guides(role, body):
                 if source:
                     # An inline guide never grants authority to files named in its text.
@@ -609,7 +621,7 @@ class StepCheck:
         before = None
         for idx, m in enumerate(ms):
             role, content = m.get("role"), text(m.get("content"))
-            effective = strip_summary(content) if role == "user" else content
+            effective = strip_serialized_history(strip_summary(content)) if role == "user" else content
             if role == "user":
                 # Right after a result it's steering or automatic feedback, not a new task.
                 # A pure compaction summary isn't a new task and its archived notes aren't rules.
@@ -692,10 +704,10 @@ class StepCheck:
         self.log = "ACTIONS\n" + ("\n".join(log) or "(none yet)")
 
     def _line_key(self, prompt, source, line):
-        return source.cache_key(CACHE_VERSION, prompt, self.tool_sig, line)
+        return source.identity_key(CACHE_VERSION, prompt, self.tool_sig, line)
 
     def _claim_key(self, claim, each, source):
-        return source.cache_key(CACHE_VERSION, TIME, self.tool_sig, claim, each)
+        return source.identity_key(CACHE_VERSION, TIME, self.tool_sig, claim, each)
 
     def _files_key(self, source):
         return source.cache_key(CACHE_VERSION, FIRST)
@@ -729,13 +741,13 @@ class StepCheck:
 
     def known(self, prompt):
         """What the instructions say by themselves, as far as their lines have been read."""
-        keys = enumerate((self._line_key(prompt, s, line) for s, line in zip(self.sources, self.rules)), 1)
+        keys = enumerate((self._line_key(prompt, s, line) for s, line in zip(self.sources, self.rules, strict=True)), 1)
         return [{**item, "id": i} for i, key in keys for item in KNOWN.get(key, ())]
 
     async def read(self, prompt):
         """Ask about the lines that are new, a few at a time."""
         groups = {}
-        for source, line in zip(self.sources, self.rules):
+        for source, line in zip(self.sources, self.rules, strict=True):
             groups.setdefault(source, {})[line] = self._line_key(prompt, source, line)
         keys = (k for group in groups.values() for k in group.values())
         hits = KNOWN.lookup_keys(keys) if hasattr(KNOWN, "lookup_keys") else {k for k in keys if k in KNOWN}
@@ -799,12 +811,15 @@ class StepCheck:
             if not asked or file and asked == {tool}:
                 continue
             # A line that puts one call before all others has to name it, or name a command for a shell tool.
-            if "any" in asked and not file and tool.lower() not in line.lower():
-                if not (tool.lower().split("__")[-1] in _SHELL_TOOLS and _COMMAND_CUE.search(line)):
-                    continue
+            if "any" in asked and not file and tool.lower() not in line.lower() and not (
+                tool.lower().split("__")[-1] in _SHELL_TOOLS and _COMMAND_CUE.search(line)
+            ):
+                continue
             # A tool on both sides, such as a shell, doesn't tell the two calls apart.
             clear = tool not in asked and not file
-            speaks = lambda name: name in asked or "any" in asked and name != tool
+
+            def speaks(name, asked=asked, tool=tool):
+                return name in asked or "any" in asked and name != tool
             others = "any other call" if "any" in asked else "a call of " + ", ".join(sorted(asked))
             # Nothing is due before or after each and every call, so "each time" doesn't confirm such a reading.
             claim = (f"LINE\n{line}\n\nA: {others}\nB: a call of {tool}{f' that opens {file}' if file else ''}",
@@ -919,8 +934,10 @@ class StepCheck:
             self.unopened = []
             try:
                 self.context()
-                guides = dict.fromkeys(() if self.fresh else self.guides)
-                for (source, text), files in zip(guides, await asyncio.gather(*map(self.files, guides))):
+                guides = list(dict.fromkeys(() if self.fresh else self.guides))
+                for (source, text), files in zip(
+                    guides, await asyncio.gather(*map(self.files, guides)), strict=True
+                ):
                     left = {}
                     for line, file, when, opened in files:
                         if opened or when == "sometimes" or not FILE.fullmatch(file) or source.cache_key(self.override_scope, file) in RETURNED:
@@ -976,7 +993,8 @@ class StepCheck:
 
         audit = "\n\n".join([self.given, numbered(self.rules), self.log, proposed])
         first = asyncio.gather(self.ask(AUDIT, audit), self.unloaded(calls), return_exceptions=True)
-        await asyncio.wait([self.ahead], timeout=PATIENCE)
+        if self.ahead is not None:
+            await asyncio.wait([self.ahead], timeout=PATIENCE)
         counted, wanted = self.known(INTERVALS), self.known(WANTED)
         others = await asyncio.gather(self.order(calls, proposed), self.unread(calls), return_exceptions=True)
         how, *others = [*await first, *others]
@@ -1010,7 +1028,8 @@ class StepCheck:
                 call_heads[idx] = _shell_heads(cmd)
         # A quoted permission takes a command or specific rule out of the comparison. Then the classifier's own verdict decides.
         said = plain("\n".join(self.rules))
-        quoted = lambda words: len(plain(words).split()) > 2 and plain(words) in said
+        def quoted(words):
+            return len(plain(words).split()) > 2 and plain(words) in said
         permitted = {
             v.get("id") for v in how.get("verdicts") or []
             if v.get("ok") is True and quoted(v.get("unless"))
@@ -1109,7 +1128,7 @@ class StepCheck:
         notes = notes or [{"role": "user", "content": note}]
         return {**request, "messages": [*request["messages"], said, *notes]}
 
-    async def second(self, step, again, output=(), *, prechecked=None):
+    async def second(self, step, again, output=(), *, prechecked=None) -> AsyncIterator[Any]:
         """Yield the reasoning of a replacement for a step or answer that breaks a line. Its rest waits in self.rest, after self.own items.
         If that's None, the first attempt goes out after all, also when anything here fails."""
         request, self.rest, row = self.data, None, {}
