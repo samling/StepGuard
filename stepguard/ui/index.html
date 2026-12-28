@@ -326,7 +326,11 @@ function badgeFor(r) {
 }
 
 function callsPreview(r) {
-  if (r.kind === "answer") return `<span class="badge b-ans">ANSWER</span>`;
+  if (r.kind === "answer") {
+    const fr = r.finish_reason && r.finish_reason !== "stop" && r.finish_reason !== "completed"
+      ? ` <span class="badge b-over">${esc(r.finish_reason)}</span>` : "";
+    return `<span class="badge b-ans">ANSWER</span>${fr}`;
+  }
   const calls = r.calls || [];
   if (!calls.length) return `<span style="color:var(--muted)">(no calls)</span>`;
   return calls.map((c) => `<span class="mono">${esc(c[0])}</span>`).join(", ");
@@ -536,7 +540,7 @@ async function loadSessionsAndTraces() {
           ${badgeFor(t)}
           <strong>Step ${t.step_num}</strong>
           <span class="mono" style="color:var(--blue)">${esc(t.model)}</span>
-          <span style="color:var(--subtext)">${esc(t.client || "—")} · ${esc(t.api)}${t.stream ? " stream" : ""}</span>
+          <span style="color:var(--subtext)">${esc(t.client || "—")} · ${esc(t.api)}${t.stream ? " stream" : ""}${t.finish_reason ? ` · ${esc(t.finish_reason)}` : ""}</span>
           <span class="right">${fmtTime(t.created_at)} · check ${fmtMs(t.check_ms)} · total ${fmtMs(t.total_ms)}${t.hidden_retry_tokens ? ` · +${fmtNum(t.hidden_retry_tokens)} hidden tok` : ""}</span>
           <button class="btn" style="padding:2px 8px;font-size:11px" onclick="openTrace(${t.id})">Inspect</button>
         </div>
@@ -589,7 +593,7 @@ async function openTrace(id) {
     <div style="margin-bottom:10px">${badgeFor(t)} <span class="mono" style="margin-left:8px;color:var(--subtext)">${esc(fmtDateTime(t.created_at))}</span></div>
     <div class="kv">
       <div><div class="k">Model</div><div class="v mono">${esc(t.model)}</div></div>
-      <div><div class="k">Route / API</div><div class="v">${esc(t.route)} · ${esc(t.api)}${t.stream ? " SSE" : ""}</div></div>
+      <div><div class="k">Route / API</div><div class="v">${esc(t.route)} · ${esc(t.api)}${t.stream ? " SSE" : ""}${t.finish_reason ? ` · ${esc(t.finish_reason)}` : ""}</div></div>
       <div><div class="k">Check / Total</div><div class="v">${fmtMs(t.check_ms)} / ${fmtMs(t.total_ms)}</div></div>
       <div><div class="k">Classifier</div><div class="v">${t.classifier_calls} calls · ${fmtNum(t.classifier_prompt_tokens + t.classifier_completion_tokens)} tok</div></div>
       <div><div class="k">Main / Hidden Tok</div><div class="v">${fmtNum(t.main_completion_tokens)} / +${fmtNum(t.hidden_retry_tokens)}</div></div>

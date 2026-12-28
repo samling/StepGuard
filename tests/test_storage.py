@@ -231,6 +231,61 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         bus.unsubscribe(q2)
         self.assertEqual(bus.subscriber_count, 0)
 
+    def test_auto_migrates_legacy_db_missing_finish_reason(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "legacy.sqlite3")
+            conn = sqlite3.connect(db)
+            conn.execute(
+                """
+                CREATE TABLE traces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    session_id TEXT NOT NULL,
+                    session_label TEXT NOT NULL,
+                    route TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    api TEXT NOT NULL,
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    client TEXT NOT NULL DEFAULT '',
+                    step_num INTEGER NOT NULL DEFAULT 1,
+                    kind TEXT NOT NULL DEFAULT 'step',
+                    calls_json TEXT NOT NULL DEFAULT '[]',
+                    answer_preview TEXT,
+                    broken_count INTEGER NOT NULL DEFAULT 0,
+                    broken_lines_json TEXT NOT NULL DEFAULT '[]',
+                    why_json TEXT NOT NULL DEFAULT '[]',
+                    reasons_json TEXT NOT NULL DEFAULT '{}',
+                    second_calls_json TEXT,
+                    second_text_preview TEXT,
+                    overruled INTEGER NOT NULL DEFAULT 0,
+                    check_ms INTEGER NOT NULL DEFAULT 0,
+                    total_ms INTEGER NOT NULL DEFAULT 0,
+                    classifier_calls INTEGER NOT NULL DEFAULT 0,
+                    classifier_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    classifier_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    classifier_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    main_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    main_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    hidden_retry_tokens INTEGER NOT NULL DEFAULT 0,
+                    known_hits INTEGER NOT NULL DEFAULT 0,
+                    known_misses INTEGER NOT NULL DEFAULT 0,
+                    workflow_stage TEXT NOT NULL DEFAULT '',
+                    workflow_notices INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            st = Storage(db)
+            tid = st.record_trace({"session_id": "s", "session_label": "S", "route": "r", "model": "m", "finish_reason": "length"})
+            row = st.get_trace(tid)
+            self.assertEqual(row["finish_reason"], "length")
+            st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

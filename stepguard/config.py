@@ -100,6 +100,7 @@ class DefaultsConfig:
     timeout_s: float = 20.0
     router_timeout_s: float = 8.0
     keepalive_s: float = 15.0
+    record_answers: bool = True
     record_passthrough: bool = False
 
 
@@ -188,6 +189,8 @@ class AppConfig:
                 "hold_max_chars": self.defaults.hold_max_chars,
                 "concurrency": self.defaults.concurrency,
                 "timeout_s": self.defaults.timeout_s,
+                "record_answers": self.defaults.record_answers,
+                "record_passthrough": self.defaults.record_passthrough,
             },
             "reranker": {
                 "enabled": bool(self.reranker.url),
@@ -250,6 +253,7 @@ def load_config(path: str | None = None) -> AppConfig:
         timeout_s=float(df.get("timeout_s", os.environ.get("STEP_CHECK_TIMEOUT_S", "20.0"))),
         router_timeout_s=float(df.get("router_timeout_s", os.environ.get("SKILL_ROUTER_TIMEOUT_S", "8.0"))),
         keepalive_s=float(df.get("keepalive_s", 15.0)),
+        record_answers=bool(df.get("record_answers", True)),
         record_passthrough=bool(df.get("record_passthrough", False)),
     )
 

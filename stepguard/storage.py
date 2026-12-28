@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS traces (
     known_misses INTEGER NOT NULL DEFAULT 0,
     workflow_stage TEXT NOT NULL DEFAULT '',
     workflow_notices INTEGER NOT NULL DEFAULT 0,
+    finish_reason TEXT NOT NULL DEFAULT '',
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
@@ -351,14 +352,21 @@ class Storage:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
             conn.commit()
             self._conn = conn
         except (OSError, sqlite3.Error) as exc:
             logger.warning("storage=fallback_memory cause=%s", type(exc).__name__)
             conn = sqlite3.connect(":memory:", check_same_thread=False)
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
             conn.commit()
             self._conn = conn
+
+    def _migrate(self, conn: sqlite3.Connection):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(traces)").fetchall()}
+        if "finish_reason" not in cols:
+            conn.execute("ALTER TABLE traces ADD COLUMN finish_reason TEXT NOT NULL DEFAULT ''")
 
     def close(self):
         with self._lock:
@@ -407,6 +415,7 @@ class Storage:
             int(row.get("known_misses") or 0),
             str(row.get("workflow_stage") or ""),
             int(row.get("workflow_notices") or 0),
+            str(row.get("finish_reason") or "")[:40],
             (str(row["error"])[:200] if row.get("error") else None),
         )
         trace_id = 0
@@ -421,8 +430,8 @@ class Storage:
                         check_ms, total_ms, classifier_calls, classifier_prompt_tokens,
                         classifier_completion_tokens, classifier_cached_tokens, main_prompt_tokens,
                         main_completion_tokens, hidden_retry_tokens, known_hits, known_misses,
-                        workflow_stage, workflow_notices, error
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        workflow_stage, workflow_notices, finish_reason, error
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     payload,
                 )
@@ -451,7 +460,8 @@ class Storage:
                                 "seconds": round(payload[19] / 1000.0, 2),
                                 "second": second_calls,
                                 "said": payload[17],
-                                "error": payload[32],
+                                "finish_reason": payload[32],
+                                "error": payload[33],
                             },
                             ensure_ascii=False,
                         )
@@ -480,7 +490,8 @@ class Storage:
             "total_ms": payload[20],
             "classifier_calls": payload[21],
             "hidden_retry_tokens": payload[27],
-            "error": payload[32],
+            "finish_reason": payload[32],
+            "error": payload[33],
         }
         self.bus.publish(event)
         return trace_id

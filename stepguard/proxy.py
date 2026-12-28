@@ -71,6 +71,36 @@ def _session_info(data: dict, responses: bool) -> tuple[str, str]:
     return sid, f"{first[:60]} #{sid[:4]}"
 
 
+def _response_finish_reason(resp, *, responses: bool) -> str:
+    if not isinstance(resp, dict):
+        return ""
+    if responses:
+        status = str(resp.get("status") or "")
+        if status == "incomplete":
+            details = resp.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else ""
+            return f"incomplete:{reason}" if reason else "incomplete"
+        return status
+    choices = resp.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        return str(choices[0].get("finish_reason") or "")
+    return ""
+
+
+def _response_answer_text(resp, *, responses: bool) -> str | None:
+    if not isinstance(resp, dict):
+        return None
+    if responses:
+        text = step_check.items_step(resp.get("output") or ()).text
+        return text[:3000] if text else None
+    choices = resp.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        text = msg.get("content") if isinstance(msg, dict) else None
+        return str(text)[:3000] if text else None
+    return None
+
+
 def _sse_line(obj, *, responses: bool = False) -> bytes:
     plain = to_plain(obj)
     payload = json.dumps(plain, ensure_ascii=False)
@@ -247,7 +277,12 @@ class StepGuardProxy:
             )
             return kept, discarded
 
-        def flush_traces(error_override: str | None = None):
+        def flush_traces(
+            error_override: str | None = None,
+            *,
+            finish_reason: str = "",
+            answer_preview: str | None = None,
+        ):
             total_ms = int((time.monotonic() - t0) * 1000)
             kept_u, discarded_u = usage_split()
             main_p = kept_u.prompt_tokens
@@ -289,10 +324,11 @@ class StepGuardProxy:
                             "hidden_retry_tokens": hidden if is_last else 0,
                             "known_hits": rec.get("known_hits", 0) if is_last else 0,
                             "known_misses": rec.get("known_misses", 0) if is_last else 0,
+                            "finish_reason": finish_reason if is_last else "",
                             "error": rec.get("error") or (error_override if is_last else None),
                         }
                     )
-            elif error_override or self.config.defaults.record_passthrough:
+            elif error_override or self.config.defaults.record_answers or self.config.defaults.record_passthrough:
                 sid, slabel = _session_info(data, responses)
                 self.storage.record_trace(
                     {
@@ -305,6 +341,7 @@ class StepGuardProxy:
                         "client": client_ua,
                         "step_num": len(getattr(checker, "used", ())) + 1,
                         "kind": "answer",
+                        "answer_preview": answer_preview,
                         "total_ms": total_ms,
                         "classifier_calls": cls_usage.calls,
                         "classifier_prompt_tokens": cls_usage.prompt_tokens,
@@ -313,6 +350,9 @@ class StepGuardProxy:
                         "main_prompt_tokens": main_p,
                         "main_completion_tokens": main_c,
                         "hidden_retry_tokens": hidden,
+                        "known_hits": getattr(checker, "known_hits", 0),
+                        "known_misses": getattr(checker, "known_misses", 0),
+                        "finish_reason": finish_reason,
                         "error": error_override,
                     }
                 )
@@ -348,7 +388,10 @@ class StepGuardProxy:
                 if settled is not None and eff.sum_retry_usage:
                     merge_usage_into(final_resp, discarded_u, responses=responses)
                 self.policy.observe({"litellm_call_id": call_id}, final_resp)
-                flush_traces()
+                flush_traces(
+                    finish_reason=_response_finish_reason(final_resp, responses=responses),
+                    answer_preview=_response_answer_text(final_resp, responses=responses),
+                )
                 return JSONResponse(to_plain(final_resp))
             except UpstreamError as exc:
                 self.policy.pending.pop(call_id, None)
@@ -377,6 +420,7 @@ class StepGuardProxy:
             err_name = None
             stream_step = step_check.Step()
             stream_final_resp = None
+            stream_finish_reason = ""
             try:
                 first_u = UsageAcc()
                 attempt_usages.append(first_u)
@@ -399,8 +443,15 @@ class StepGuardProxy:
                         continue
                     if responses and item.get("type") in step_check.FINAL:
                         stream_final_resp = item.get("response")
+                        stream_finish_reason = _response_finish_reason(stream_final_resp, responses=True)
                     elif not responses and getattr(item, "choices", None):
-                        stream_step.add(item.choices[0].delta)
+                        ch0 = item.choices[0]
+                        delta = getattr(ch0, "delta", None)
+                        if delta is not None:
+                            stream_step.add(delta)
+                        fr = getattr(ch0, "finish_reason", None)
+                        if fr:
+                            stream_finish_reason = str(fr)
                     if eff.sum_retry_usage and checker.rest is not None and len(attempt_usages) > 1:
                         if (responses and item.get("type") in step_check.FINAL) or (
                             not responses and isinstance(item.get("usage"), dict)
@@ -410,6 +461,9 @@ class StepGuardProxy:
                     yield _sse_line(item, responses=responses)
                 if not responses:
                     yield b"data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                err_name = "ClientDisconnected"
+                raise
             except UpstreamError as exc:
                 err_name = f"UpstreamHTTP{exc.status_code}"
                 err_payload = {"error": {"message": exc.body.decode("utf-8", "replace")[:500], "code": exc.status_code}}
@@ -428,7 +482,7 @@ class StepGuardProxy:
                             "choices": [
                                 {
                                     "message": {"tool_calls": stream_step.tool_calls or None},
-                                    "finish_reason": "tool_calls" if stream_step.calls else "stop",
+                                    "finish_reason": stream_finish_reason or ("tool_calls" if stream_step.calls else "stop"),
                                 }
                             ],
                             "usage": {"completion_tokens": kept_u.completion_tokens},
@@ -436,7 +490,12 @@ class StepGuardProxy:
                         self.policy.observe({"litellm_call_id": call_id}, synth)
                 else:
                     self.policy.pending.pop(call_id, None)
-                flush_traces(err_name)
+                ans_prev = (
+                    _response_answer_text(stream_final_resp, responses=True)
+                    if responses
+                    else (stream_step.text[:3000] if stream_step.text else None)
+                )
+                flush_traces(err_name, finish_reason=stream_finish_reason, answer_preview=ans_prev)
 
         return StreamingResponse(
             sse_body(),

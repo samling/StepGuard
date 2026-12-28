@@ -730,6 +730,44 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
             await mock_http.aclose()
             await upstream.aclose()
 
+    async def test_checked_pure_text_answer_records_finish_reason_and_preview(self):
+        def handler(req: httpx.Request):
+            body = json.loads(req.content.decode())
+            if body["model"] == "lite-cls":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": _classifier_reply(body["messages"][0]["content"], body["messages"][1]["content"])}}]},
+                )
+            chunks = [
+                {"id": "ans-1", "choices": [{"index": 0, "delta": {"content": "Partial answer cut off"}, "finish_reason": None}]},
+                {"id": "ans-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
+                {"id": "ans-1", "choices": [], "usage": {"prompt_tokens": 500, "completion_tokens": 999, "total_tokens": 1499}},
+            ]
+            return httpx.Response(200, content=_chat_sse(chunks), headers={"content-type": "text/event-stream"})
+
+        app, upstream, mock_http = self._make_app(handler)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sg") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "main-model",
+                        "stream": True,
+                        "tools": CHAT_TOOLS,
+                        "messages": [{"role": "user", "content": "Explain harnesses"}],
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+                traces = self.storage.list_traces()
+                self.assertEqual(len(traces), 1)
+                self.assertEqual(traces[0]["kind"], "answer")
+                self.assertEqual(traces[0]["finish_reason"], "length")
+                self.assertEqual(traces[0]["answer_preview"], "Partial answer cut off")
+                self.assertEqual(traces[0]["main_completion_tokens"], 999)
+        finally:
+            await mock_http.aclose()
+            await upstream.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()
