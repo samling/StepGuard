@@ -103,6 +103,10 @@ name: sample
     def test_helpers_catalog_and_tool_error_detection(self):
         xml = "<available_skills><skill><name>alpha</name><description>Do alpha</description></skill></available_skills>"
         self.assertEqual(helpers.extract_catalog_skills(xml), {"alpha": "Do alpha"})
+        self.assertEqual(
+            helpers.extract_text([{"type": "input_text", "text": "Hello"}, {"type": "output_text", "text": "World"}]),
+            "Hello\nWorld",
+        )
         self.assertTrue(helpers.is_tool_error({"role": "tool", "content": "Traceback (most recent call last):\nBoom"}))
         self.assertFalse(helpers.is_tool_error({"role": "tool", "content": "def handle_error(): return True"}))
 

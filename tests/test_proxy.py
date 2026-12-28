@@ -462,7 +462,7 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                         "stream": True,
                         "instructions": RULE,
                         "tools": RESP_TOOLS,
-                        "input": [{"role": "user", "content": "Inspect a.py"}],
+                        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Inspect a.py"}]}],
                     },
                 )
                 self.assertEqual(r.status_code, 200)
@@ -475,6 +475,8 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(completed["response"]["output"][0]["name"], "read")
                 self.assertEqual(completed["response"]["usage"]["input_tokens"], 220)
                 self.assertEqual(completed["response"]["usage"]["output_tokens"], 40)
+                traces = self.storage.list_traces()
+                self.assertTrue(traces[0]["session_label"].startswith("Inspect a.py #"))
         finally:
             await mock_http.aclose()
             await upstream.aclose()

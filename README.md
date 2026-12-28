@@ -2,12 +2,24 @@
 
 StepGuard is a standalone proxy that checks tool calls and answers for any OpenAI-compatible LLM. It supports the Chat Completions and Responses APIs. It includes a SQLite WAL store for traces and cached rules, a Prometheus metrics endpoint, and a live Web UI.
 
-## Topology
+## Why StepGuard Exists
 
-StepGuard runs either **between LiteLLM and your model engines** or **directly in front of an OpenAI-compatible endpoint**.
+Tool-using models often ignore rules that already appear in their system prompt, developer prompt, or loaded skills. They run shell commands instead of dedicated file tools, skip required guide files, or miss prerequisite steps.
+
+StepGuard sits on the inference path and checks each proposed tool call before the client executes it. It also holds an answer when a loaded skill requires an unread file first. When a step breaks a rule, StepGuard refuses it with the rule and reason, and gives the model one retry.
+
+StepGuard acts only at inference time. It requires no weight updates, no fine-tuning, and no changes to your agent client.
+
+## Deployment Topologies
+
+StepGuard runs in front of any OpenAI-compatible model server or proxy (such as vLLM, SGLang, llama.cpp, OpenAI, OpenRouter, or LiteLLM). It can also sit between a gateway proxy and its upstream model engines.
 
 ```text
-Client ──▶ LiteLLM (:4000) ──▶ StepGuard (:4010 /r/{route}/v1) ──▶ vLLM / OpenAI API
+Direct in front of a model server or proxy:
+Client ──▶ StepGuard (:4010 /v1 or /r/{route}/v1) ──▶ vLLM / OpenAI / Proxy
+
+Behind a gateway or router (such as LiteLLM):
+Client ──▶ Gateway (:4000) ──▶ StepGuard (:4010 /r/{route}/v1) ──▶ Model Engine
                                    │
                                    ├── Admin & Web UI (:4011 /)
                                    ├── Live SSE Stream (:4011 /api/stream)
@@ -17,7 +29,12 @@ Client ──▶ LiteLLM (:4000) ──▶ StepGuard (:4010 /r/{route}/v1) ─�
 
 - **Named routes:** `/r/{route}/v1/chat/completions`, `/r/{route}/v1/responses`, and `/r/{route}/v1/models`.
 - **Default route:** `/v1/chat/completions`, `/v1/responses`, and `/v1/models`. StepGuard selects `default_route`, or the only configured route when one route exists.
-- **LiteLLM integration:** Keep LiteLLM stock with no custom Python callbacks. Set `general_settings.forward_client_headers_to_llm_api: true` in LiteLLM's `config.yaml` so opt-out headers (`x-step-check: off`, `x-skill-reminder: off`) reach StepGuard. Point each model `api_base` URL to `http://127.0.0.1:4010/r/<route>/v1`.
+
+### LiteLLM Setup Notes
+
+When you place StepGuard behind LiteLLM, keep LiteLLM stock with no custom Python callbacks. Set `general_settings.forward_client_headers_to_llm_api: true` in LiteLLM's `config.yaml` so per-request opt-out headers reach StepGuard. Point each checked model `api_base` URL to `http://127.0.0.1:4010/r/<route>/v1`.
+
+You can also place StepGuard in front of LiteLLM by pointing clients at StepGuard and setting a route `upstream_base` to LiteLLM's `/v1` endpoint.
 
 ## Key Features
 
@@ -31,7 +48,7 @@ Client ──▶ LiteLLM (:4000) ──▶ StepGuard (:4010 /r/{route}/v1) ─�
 
 ## Per-Request Opt-Out Headers
 
-Clients can bypass checks on any request. LiteLLM forwards these headers when you set `forward_client_headers_to_llm_api: true`:
+Clients can bypass checks on any request. Any intermediate proxy must forward these headers to StepGuard:
 
 - `x-step-check: off` (or `false`): skips `step_check` checks.
 - `x-skill-reminder: off` (or `false`): skips both workflow reminders and `step_check`.
