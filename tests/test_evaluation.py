@@ -39,6 +39,19 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 SystemOneConfig(shadow_audit_rate=bad)
 
+    def test_report_tracks_bypasses_without_fabricating_gate_scores(self):
+        self.store.record_trace({
+            "route": "test", "check_tier": "s2", "check_ms": 317,
+            "tier_details": {"s1": [], "s2": ["audit"], "bypassed": [
+                {"hook": "audit_gate", "outcome": "bypass", "estimated_tokens": 9000, "reason": "token_budget"}
+            ]},
+        })
+        data = report(self.store.list_traces(), {"1": True})
+        self.assertEqual(data["bypasses"], {"audit_gate": 1})
+        self.assertEqual(data["profiles"][0]["context"], "8k+")
+        self.assertEqual(data["profiles"][0]["audit_gate"], "bypass")
+        self.assertEqual(data["labeled"], 0)
+
     def test_threshold_sweep_uses_reviewed_labels_and_both_shell_scores(self):
         for p_shell in (0.1, 0.2, 0.9):
             self.store.record_trace({

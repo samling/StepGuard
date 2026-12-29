@@ -11,7 +11,7 @@ LINE_SOURCE_TYPES = ("system", "developer", "user", "skill", "reference")
 DEFAULT_CACHE_LINE_SOURCES = frozenset(LINE_SOURCE_TYPES)
 
 
-def _cache_flag(value):
+def _bool_flag(value):
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on")
     return bool(value)
@@ -36,7 +36,7 @@ def _cache_line_sources(value, base: frozenset[str] = DEFAULT_CACHE_LINE_SOURCES
         for raw_name, raw_on in value.items():
             name = str(raw_name).strip().lower()
             if name in DEFAULT_CACHE_LINE_SOURCES:
-                if _cache_flag(raw_on):
+                if _bool_flag(raw_on):
                     enabled.add(name)
                 else:
                     enabled.discard(name)
@@ -136,10 +136,15 @@ class SystemOneConfig:
     route_skills: bool = True
     classify_time: bool = True
     shadow_audit_rate: float = 0.0
+    adaptive_routing: bool = True
+    single_max_tokens: int = 2750
+    batch_max_tokens: int = 6000
 
     def __post_init__(self):
         if not 0 <= self.shadow_audit_rate <= 1:
             raise ValueError("system_one.shadow_audit_rate must be between 0 and 1")
+        if not 0 < self.single_max_tokens <= self.batch_max_tokens:
+            raise ValueError("system_one requires 0 < single_max_tokens <= batch_max_tokens")
 
 
 @dataclass
@@ -344,6 +349,9 @@ class AppConfig:
                 "route_skills": self.system_one.route_skills,
                 "classify_time": self.system_one.classify_time,
                 "shadow_audit_rate": self.system_one.shadow_audit_rate,
+                "adaptive_routing": self.system_one.adaptive_routing,
+                "single_max_tokens": self.system_one.single_max_tokens,
+                "batch_max_tokens": self.system_one.batch_max_tokens,
             },
             "routes": {
                 name: {
@@ -420,6 +428,9 @@ def load_config(path: str | None = None) -> AppConfig:
         route_skills=bool(s1.get("route_skills", True)),
         classify_time=bool(s1.get("classify_time", True)),
         shadow_audit_rate=float(s1.get("shadow_audit_rate", 0)),
+        adaptive_routing=_bool_flag(s1.get("adaptive_routing", True)),
+        single_max_tokens=int(s1.get("single_max_tokens", SystemOneConfig.single_max_tokens)),
+        batch_max_tokens=int(s1.get("batch_max_tokens", SystemOneConfig.batch_max_tokens)),
     )
     defaults = DefaultsConfig(
         step_check=bool(df.get("step_check", True)),

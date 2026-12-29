@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from stepguard.config import load_config
+from stepguard.config import SystemOneConfig, load_config
 
 
 class ConfigTests(unittest.TestCase):
@@ -209,6 +209,11 @@ routes:
         finally:
             os.unlink(cfg_path)
 
+    def test_routing_limits_must_be_positive_and_ordered(self):
+        for single, batch in ((0, 6000), (3000, 2999), (-1, -1)):
+            with self.assertRaises(ValueError):
+                SystemOneConfig(single_max_tokens=single, batch_max_tokens=batch)
+
     def test_system_one_config_and_secret_redaction(self):
         yaml_text = """
 system_one:
@@ -219,6 +224,9 @@ system_one:
   audit_pass_max_prob: 0.12
   choice_min_prob: 0.8
   shadow_audit_rate: 0.02
+  adaptive_routing: "false"
+  single_max_tokens: 1500
+  batch_max_tokens: 4500
   gate_answers: false
 defaults:
   system_one: true
@@ -245,6 +253,9 @@ routes:
             safe = cfg.sanitized_dict()
             self.assertTrue(safe["system_one"]["enabled"])
             self.assertEqual(safe["system_one"]["shadow_audit_rate"], 0.02)
+            self.assertFalse(safe["system_one"]["adaptive_routing"])
+            self.assertEqual(safe["system_one"]["single_max_tokens"], 1500)
+            self.assertEqual(safe["system_one"]["batch_max_tokens"], 4500)
             self.assertNotIn("super-secret-s1", str(safe))
         finally:
             os.unlink(cfg_path)

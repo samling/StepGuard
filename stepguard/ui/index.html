@@ -633,9 +633,16 @@ function badgeFor(r) {
   return `<span class="badge b-pass">PASS</span>`;
 }
 
+function routeBudget(ev) {
+  return `${fmtNum(ev.estimated_tokens)} estimated tokens · limit ${fmtNum(ev.limit_tokens)} · ${ev.checks} ${ev.checks === 1 ? "check" : "checks"}`;
+}
+
 function tierSummaryText(r) {
   const details = r.tier_details || {};
   const parts = [];
+  for (const ev of details.bypassed || []) {
+    parts.push(`${ev.hook} skipped System-1 (${routeBudget(ev)})`);
+  }
   for (const ev of details.s1 || []) {
     const bits = [];
     if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
@@ -675,8 +682,9 @@ function tierBadge(r, hideEmpty = false) {
 function renderTierBreakdown(t) {
   const details = t.tier_details || {};
   const s1 = details.s1 || [];
+  const bypassed = details.bypassed || [];
   const s2 = details.s2 || [];
-  if (!s1.length && !s2.length) return "";
+  if (!s1.length && !s2.length && !bypassed.length) return "";
   const formatSignal = (ev) => {
     const bits = [];
     if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
@@ -686,11 +694,13 @@ function renderTierBreakdown(t) {
     if (ev.chosen != null) bits.push(`choice=${ev.chosen} (p=${ev.prob ?? "—"})`);
     if (ev.cap != null) bits.push(`cap=${ev.cap}`);
     if (ev.floor != null) bits.push(`floor=${ev.floor}`);
+    if (ev.estimated_tokens != null) bits.push(routeBudget(ev));
     if (ev.error) bits.push(`error=${ev.error}`);
     return bits.join(" · ") || "—";
   };
   const outcomeClass = (o) => o === "pass" ? "b-pass" : o === "error" ? "b-err" : "b-over";
   return `<h4>Check Tier Breakdown</h4>
+    ${bypassed.map(ev => `<div>${esc(ev.hook)} skipped System-1 · ${esc(routeBudget(ev))}</div>`).join("")}
     ${details.shadow ? `<div>Shadow audit · ${esc(details.shadow.outcome)} · ${fmtMs(details.shadow.ms)} · ${fmtNum(details.shadow.prompt_tokens)} input tokens</div>` : ""}
     ${s1.length ? `<table>
       <thead><tr><th>System-1 Hook</th><th>Outcome</th><th>Signal</th><th class="num">Prompt Tok</th><th class="num">Latency</th></tr></thead>

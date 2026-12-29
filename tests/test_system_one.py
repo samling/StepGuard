@@ -11,6 +11,67 @@ from stepguard.storage import Storage
 
 
 class SystemOneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_routing_boundary_and_opt_out(self):
+        decider = AsyncMock(return_value={"violation": {"noul": 0.01}})
+        events = []
+        body = "Inspect the checkout.\n" * 12
+        self.assertTrue(await system_one.gate_audit(body, decider=decider, telemetry=events))
+        estimate = events[-1]["estimated_tokens"]
+        with patch.object(system_one, "SYSTEM_ONE_SINGLE_MAX_TOKENS", estimate):
+            self.assertTrue(await system_one.gate_audit(body, decider=decider))
+        decider.reset_mock()
+        with patch.object(system_one, "SYSTEM_ONE_SINGLE_MAX_TOKENS", estimate - 1):
+            self.assertIsNone(await system_one.gate_audit(body, decider=decider, telemetry=events))
+            decider.assert_not_awaited()
+            self.assertEqual(events[-1]["outcome"], "bypass")
+            self.assertNotIn("prompt_tokens", events[-1])
+            with patch.object(system_one, "SYSTEM_ONE_ADAPTIVE_ROUTING", False):
+                self.assertTrue(await system_one.gate_audit(body, decider=decider, telemetry=events))
+                self.assertNotIn("estimated_tokens", events[-1])
+            decider.assert_awaited_once()
+
+    async def test_cost_counts_repeated_state_but_budget_counts_generative_calls(self):
+        state = "Read " * 1200
+        decider = AsyncMock(return_value={"violation": {"noul": 0.01}, "o0": {"noul": 0.01}})
+        events = []
+        kwargs = {"decider": decider, "telemetry": events}
+        # Shell and multiple unread files each still replace just one generative check.
+        self.assertIsNone(await system_one.gate_audit(state, has_shell=True, **kwargs))
+        files = [("f1", "a.md", []), ("f2", "b.md", [])]
+        self.assertIsNone(await system_one.gate_answer(state, files, **kwargs))
+        decider.assert_not_awaited()
+        for event in events:
+            self.assertEqual(event["checks"], 1)
+            self.assertGreater(event["estimated_tokens"], event["limit_tokens"])
+        orders = [("o0", "Test before deploying.", False)]
+        self.assertEqual(await system_one.gate_step(state, order_items=orders, **kwargs), (True, {"o0": True}))
+        self.assertEqual(events[-1]["checks"], 2)
+        self.assertEqual(events[-1]["limit_tokens"], 4125)
+        self.assertGreater(events[-1]["estimated_tokens"], events[0]["limit_tokens"])
+        self.assertIsNone(await system_one.gate_orders(state, [(f"o{i}", "Test first.", False) for i in range(5)],
+                                                       **kwargs))
+        self.assertEqual(events[-1]["limit_tokens"], 6000)
+        decider.assert_awaited_once()
+
+    async def test_large_choices_and_dense_inputs_skip_decision_http(self):
+        decider = AsyncMock()
+        events = []
+        skills = {f"skill{i}": "read files " * 25 for i in range(80)}
+        self.assertIsNone(await system_one.route_skill("Inspect", skills, decider=decider, telemetry=events))
+        for body in ("a/" * 2000, "路径" * 1600, "abc " * 10000):
+            self.assertIsNone(await system_one.gate_audit(body, decider=decider, telemetry=events))
+        self.assertTrue(all(e["reason"] == "token_budget" for e in events))
+        decider.assert_not_awaited()
+
+    async def test_verification_keeps_its_own_context_budget(self):
+        decider = AsyncMock(return_value={"v0": {"noul": 0.91}})
+        with patch.object(system_one, "SYSTEM_ONE_SINGLE_MAX_TOKENS", 1):
+            items = [("v0", "Use read instead of bash.", {"tools": ["read"]})]
+            self.assertEqual(await system_one.verify_rules("wanted", items, decider=decider), {"v0": True})
+            huge = [("v0", "read " * 9000, {"tools": ["read"]})]
+            self.assertIsNone(await system_one.verify_rules("wanted", huge, decider=decider))
+        decider.assert_awaited_once()
+
     def test_endpoint_url_and_answer_parsers(self):
         self.assertEqual(system_one._endpoint_url("http://127.0.0.1:8005"), "http://127.0.0.1:8005/v1/systemone")
         self.assertEqual(system_one._endpoint_url("http://127.0.0.1:8005/v1/"), "http://127.0.0.1:8005/v1/systemone")

@@ -42,9 +42,10 @@ flowchart TD
     K -->|"Hit"| READY["Rule metadata ready"]
     K -->|"Miss"| CLS["Classify line with projected tools"]
     CLS --> READY
-    READY --> S1["3. Optional System-1 gate (/v1/systemone)"]
+    READY -->|"Enabled and within budget"| S1["3. Optional System-1 gate (/v1/systemone)"]
     S1 -->|"High-confidence PASS"| OUT["Forward original calls to agent"]
-    S1 -->|"Flagged, uncertain, or disabled"| AUD["4. Generative System-2 audit"]
+    S1 -->|"Flagged, uncertain, or unavailable"| AUD["4. Generative System-2 audit"]
+    READY -->|"Disabled or over budget"| AUD
     AUD -->|"No violation"| OUT
     AUD -->|"Violation found"| RETRY["Ask main model for one replacement"]
     RETRY --> OUT2["Forward replacement on same stream"]
@@ -66,14 +67,15 @@ Most agent tool calls follow every instruction. Running a generative LLM audit o
 
 StepGuard supports an optional **two-tier architecture**. It pairs a fast **System-1 decision model** (such as `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` over `/v1/systemone`) with a **System-2 generative classifier**:
 
-- **System-1 decision model (fast path):** Reads the request state once with bidirectional attention and returns 1 decision readout containing calibrated probabilities (`noul` yes/no or `choice` selection). It generates no prose, avoids JSON syntax errors, and allocates 0 GiB of KV cache.
-- **System-2 generative classifier (escalation path):** Runs only when System-1 flags a possible violation, returns an uncertain probability, or is offline. It extracts the exact violated rule ID, offending call index, quoted `"unless"` exception, and short retry reason.
+- The **System-1 decision model** returns probabilities for binary (`noul`) and categorical (`choice`) questions. A single request can include several questions about the same state.
+- The **System-2 generative classifier** handles large requests directly and checks possible violations, uncertain decisions and gate failures. It extracts the violated rule ID, offending call index, quoted `"unless"` exception and retry reason.
 
 ```mermaid
 flowchart LR
-    P["Proposed calls + rules + CWD + history"] --> G["System-1 Gate (/v1/systemone)"]
+    P["Proposed calls + rules + CWD + history"] -->|"Within budget"| G["System-1 Gate (/v1/systemone)"]
     G -->|"P(violation) <= 0.15 and P(shell_replaceable) <= 0.15"| PASS["Fast PASS (0 generative calls)"]
     G -->|"P > 0.15 or timeout/error"| S2["Generative AUDIT (System-2)"]
+    P -->|"Over budget"| S2
     S2 -->|"No violation or written exception"| PASS2["Forward original calls"]
     S2 -->|"Violation (rule ID, call #, reason)"| RETRY["One-shot retry with rule feedback"]
 ```
@@ -83,12 +85,27 @@ flowchart LR
 | Check | `/v1/systemone` question | Fast path (0 generative calls) | Escalation to generative classifier |
 | --- | --- | --- | --- |
 | **Step `AUDIT`** (`gate_audit`) | `violation` (`noul`) plus `shell_replaceable` (`noul`) when calling a shell tool | Both probabilities `<= audit_pass_max_prob` (default `0.15`) pass immediately | Probability `> 0.15` runs generative `AUDIT` for rule IDs, call indices, and reasons |
-| **Open `BEFORE`/`AFTER` orders** (`gate_orders`) | One `noul` per open rule in one shared-state pass | Rules with probability `<= 0.15` clear immediately | Rules with probability `> 0.15` escalate to generative `BEFORE`/`AFTER` |
-| **Unread `LAST` files** (`gate_answers`) | One `noul` per unread file in one shared-state pass | Files with probability `<= 0.15` clear as not due | Files with probability `> 0.15` escalate to generative `LAST` |
+| **Open `BEFORE`/`AFTER` orders** (`gate_orders`) | One `noul` per open rule in one request | Rules with probability `<= 0.15` clear immediately | Rules with probability `> 0.15` escalate to generative `BEFORE`/`AFTER` |
+| **Unread `LAST` files** (`gate_answers`) | One `noul` per unread file in one request | Files with probability `<= 0.15` clear as not due | Files with probability `> 0.15` escalate to generative `LAST` |
 | **Skill routing** (`route_skills`) | One `choice` over catalog skills plus `none` (up to 255 skills) | Winning probability `>= choice_min_prob` (default `0.75`) returns directly | Probability `< 0.75` escalates to generative `PICK_SKILL` |
 | **`TIME` gate confirmation** (`classify_time`) | One 4-way `choice` (`before`, `each_time`, `later`, `open`) | Winning probability `>= 0.75` caches and returns directly | Probability `< 0.75` escalates to generative `TIME` |
 
 All System-1 hooks **fail open**: if `/v1/systemone` times out or returns an error, StepGuard automatically escalates to the generative classifier so clients never stall.
+
+### Adaptive routing
+
+With System-1 enabled, StepGuard estimates the input size locally before sending a decision request. The estimate includes the state, question text, criteria and template overhead. Nemotron processes the state for each question, so an audit with a shell question can cost about twice as much as a basic audit.
+
+| Generative calls the gate could save | Default token budget | Example |
+| --- | ---: | --- |
+| 1 | 2,750 | An audit with or without a shell check, one skill selection, one TIME check or one guide's unread files |
+| 2 | 4,125 | An audit and one open order |
+| 3 | 5,500 | An audit and two open orders |
+| 4 or more | 6,000 | Several independent order checks |
+
+Each extra call adds half of `single_max_tokens` up to `batch_max_tokens`. Above the budget, the route's configured classifier receives the usual check input. StepGuard keeps all selected rules and the existing probability thresholds. Set `adaptive_routing: false` to try every enabled gate regardless of size. The defaults reflect Nemotron and DeepSeek Lite timings on Spark. Tune them for the models and hardware you use. Estimates can differ from server token counts.
+
+Second opinions on extracted cache entries use `batch_max_tokens` per question because they have no generative fallback. Unverified entries stay local to the request.
 
 ### Enable a System-1 decision server
 
@@ -126,6 +143,9 @@ system_one:
   gate_answers: true
   route_skills: true
   classify_time: true
+  adaptive_routing: true
+  single_max_tokens: 2750
+  batch_max_tokens: 6000
   shadow_audit_rate: 0.0
 ```
 
@@ -170,13 +190,13 @@ sequenceDiagram
     opt read_ahead is deferred (self classifier)
         S->>C: Classify uncached rules now
     end
-    alt System-1 gate enabled
+    alt System-1 gate enabled and within budget
         S->>S1: Fast pass check (state + rules + CWD + calls)
         S1-->>S: P(violation) and P(shell_replaceable)
     end
     alt System-1 high-confidence PASS
         S-->>A: Forward original tool call immediately
-    else System-1 flagged, uncertain, or disabled
+    else System-1 flagged, uncertain, unavailable or skipped
         S->>C: Generative AUDIT against rules, CWD, and history
         C-->>S: Return findings (rule IDs, call #, reasons)
         alt No violation
@@ -343,6 +363,8 @@ StepGuard formats decoded tool arguments with original line breaks and saves up 
 | **OVERRULED** | The model repeated the refused tool call on its retry. |
 
 ### Measuring the gate
+
+The trace breakdown shows each skipped gate under `tier_details.bypassed` with its estimated tokens, limit and number of generative checks. Only actual attempts appear in `tier_details.s1`. A direct generative audit with no other decision calls counts as `s2`.
 
 The dashboard reports **System-1 Fast-Pass** as the share of gated traces that stayed in System-1, recorded zero generative classifier calls, and had no refusal or error. The summary API exposes this as `tiers.s1_fast_pass_rate`. The previous measure remains available as `tiers.s1_only_rate`, which includes rule ingestion and local refusals. Latency percentiles use positive recorded check durations.
 
@@ -540,7 +562,7 @@ Run a reproducible synthetic workload with in-memory SQLite and mocked model cal
 .venv/bin/python -B -m benchmarks.replay --repeats 20
 ```
 
-To analyze a trace export, save the JSON from `/api/export/traces.json` privately and pass its path to the same command. The report groups check latency by route, tool set, System-1 input size and cache status. Exports contain sensitive session data. Keep them outside the repository.
+To analyze a trace export, save the JSON from `/api/export/traces.json` privately and pass its path to the same command. The report groups check latency by route, tool set, audit path, System-1 input size and cache status. It uses estimated size when the server supplied no token count and reports bypasses by hook. Exports contain sensitive session data. Keep them outside the repository.
 
 ```bash
 .venv/bin/python -B -m benchmarks.replay --traces /private/traces.json --labels /private/labels.json

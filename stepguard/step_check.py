@@ -839,7 +839,8 @@ class StepCheck:
             self._s1_events.append({"hook": hook, "outcome": outcome})
 
     def _tier_summary(self) -> tuple[str, dict]:
-        s1 = list(self._s1_events)
+        s1 = [e for e in self._s1_events if e["outcome"] != "bypass"]
+        bypassed = [e for e in self._s1_events if e["outcome"] == "bypass"]
         s2 = list(dict.fromkeys(self._s2_hooks))
         if s1 and not s2:
             tier = "s1"
@@ -851,7 +852,10 @@ class StepCheck:
             tier = "local"
         else:
             tier = ""
-        return tier, {"s1": s1, "s2": s2}
+        details = {"s1": s1, "s2": s2}
+        if bypassed:
+            details["bypassed"] = bypassed
+        return tier, details
 
     def _cache_enabled(self, source_type):
         return source_type in self.cache_line_sources
@@ -1857,7 +1861,8 @@ class StepCheck:
         audit_parts = [self.given]
         if self.cwd:
             audit_parts.append("CWD\n" + self.cwd)
-        audit_parts.extend([numbered(audit_rules), self._audit_log(), proposed])
+        instructions = numbered(audit_rules)
+        audit_parts.extend([instructions, self._audit_log(), proposed])
         audit = "\n\n".join(audit_parts)
 
         prepared_orders = self._prepare_orders(calls) if (self.ahead is None or self.ahead.done()) else None
@@ -1870,15 +1875,21 @@ class StepCheck:
             parts = [self.given]
             if self.cwd:
                 parts.append("CWD\n" + self.cwd)
-            parts.append("TASK\n" + ia._query(self.task))
-            if need_audit:
-                parts.append(numbered(audit_rules))
+            check_audit = need_audit and system_one.SYSTEM_ONE_GATE_AUDIT
+            task = ia._query(self.task)
+            # A long single-line user task can already be present verbatim
+            # in the numbered rules repeated across every order question.
+            if system_one.SYSTEM_ONE_ADAPTIVE_ROUTING and check_audit and len(task) > 80 and self.task in audit_rules:
+                task = f"See instruction #{audit_rules.index(self.task) + 1}."
+            parts.append("TASK\n" + task)
+            if check_audit:
+                parts.append(instructions)
             parts.extend([self._audit_log(preserve=prepared_orders[4]), proposed])
             n0 = len(self._s1_events)
             audit_ok, order_ok = await system_one.gate_step(
                 "\n\n".join(parts),
                 has_shell=has_shell_call,
-                check_audit=need_audit,
+                check_audit=check_audit,
                 order_items=order_gate_items,
                 telemetry=self._s1_events,
             )
@@ -2161,6 +2172,7 @@ class StepCheck:
             said = [items] if isinstance(items, str) else [self.policy.text(m.get("content")) for m in items if m.get("role") == "user"]
             first = " ".join((said or [""])[0].split())
             headers = (self.data.get("proxy_server_request") or {}).get("headers") or {}
+            tier, details = self._tier_summary()
             payload = {
                 "client": headers.get("user-agent", "").split(" ")[0],
                 "session": f"{first[:60]} #{digest(first)[:4]}",
@@ -2177,8 +2189,8 @@ class StepCheck:
                 },
                 "overruled": bool(row.get("overruled", False)),
                 "known_hits": self.known_hits, "known_misses": self.known_misses,
-                "check_tier": self._tier_summary()[0],
-                "tier_details": self._tier_summary()[1],
+                "check_tier": tier,
+                "tier_details": details,
                 **row,
             }
             if self.on_record is not None:

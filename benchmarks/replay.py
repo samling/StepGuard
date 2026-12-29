@@ -76,18 +76,23 @@ def report(rows, labels):
     groups = defaultdict(list)
     scored = []
     outcomes = Counter()
+    bypasses = Counter()
     for row in rows:
         if row.get("kind") != "step":
             continue
         details = row.get("tier_details") or {}
         if details.get("shadow"):
             outcomes[details["shadow"]["outcome"]] += 1
-        gate = next((e for e in details.get("s1", []) if e.get("hook") in ("audit_gate", "step_gate")), {})
-        tokens = gate.get("prompt_tokens")
+        bypassed = details.get("bypassed", [])
+        bypasses.update(e["hook"] for e in bypassed)
+        events = details.get("s1", []) + bypassed
+        gate = next((e for e in events if e.get("hook") in ("audit_gate", "step_gate")), {})
+        tokens = gate.get("prompt_tokens", gate.get("estimated_tokens"))
         size = "unknown" if tokens is None else "<4k" if tokens < 4000 else "4k-8k" if tokens < 8000 else "8k+"
         cache = "miss" if row.get("known_misses") else "hit" if row.get("known_hits") else "unmeasured"
         tools = tuple(sorted({call[0] for call in row.get("calls") or []}))
-        key = (row["route"], tools, size, cache)
+        path = "bypass" if gate.get("outcome") == "bypass" else "system_one" if gate else "none"
+        key = (row["route"], tools, size, cache, path)
         if row.get("check_ms", 0) > 0:
             groups[key].append(row["check_ms"])
         label = labels.get(str(row["id"]))
@@ -96,14 +101,14 @@ def report(rows, labels):
         if label is not None and "p_viol" in gate and gate.get("outcome") != "error":
             scored.append((max(gate["p_viol"], gate.get("p_shell", 0)), label))
     profiles = []
-    for (route, tools, size, cache), ms in sorted(groups.items()):
+    for (route, tools, size, cache, path), ms in sorted(groups.items()):
         ms.sort()
-        profiles.append({"route": route, "tools": tools, "context": size, "cache": cache, "n": len(ms),
+        profiles.append({"route": route, "tools": tools, "context": size, "cache": cache, "audit_gate": path, "n": len(ms),
                          "p50_ms": _percentile(ms, 0.5), "p95_ms": _percentile(ms, 0.95)})
     sweep = [{"cap": cap, "missed_violations": sum(score <= cap and bad for score, bad in scored),
               "clean_escalations": sum(score > cap and not bad for score, bad in scored)}
              for cap in (0.05, 0.10, 0.15, 0.20, 0.25)] if scored else []
-    return {"profiles": profiles, "shadow": outcomes, "labeled": len(scored),
+    return {"profiles": profiles, "shadow": outcomes, "bypasses": bypasses, "labeled": len(scored),
             "violations": sum(bad for _, bad in scored), "thresholds": sweep}
 
 

@@ -30,8 +30,8 @@ reranker:
   rule_min_score: 0.0
 
 # Optional System-1 decision gate/router (e.g. NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 via /v1/systemone).
-# Fast-passes clean steps, orders, answers, skill routing, and TIME checks in one forward pass,
-# escalating to the generative classifier on violations or uncertainty (disabled when url is empty).
+# An empty URL disables System-1. Large inputs, violations and uncertain decisions
+# go to the configured generative classifier.
 system_one:
   url: "${SYSTEM_ONE_URL:-}"
   model: "${SYSTEM_ONE_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4}"
@@ -44,6 +44,10 @@ system_one:
   gate_answers: true
   route_skills: true
   classify_time: true
+  # Estimate decision work locally. Set false to try every enabled gate regardless of size.
+  adaptive_routing: true
+  single_max_tokens: 2750     # One generative check, including an audit with a shell question
+  batch_max_tokens: 6000      # Each additional check adds half the single budget up to this cap
   # Fraction of approved audits to compare with the generative classifier in the background.
   # Disabled by default. This consumes extra classifier tokens.
   shadow_audit_rate: 0.0

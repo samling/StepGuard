@@ -89,6 +89,55 @@ class GuardRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sc._override_keys(proposal("read", path="a", limit=5).tool_calls),
                          sc._override_keys(proposal("read", limit=5, path="a").tool_calls))
 
+    async def test_long_audit_routes_directly_without_losing_the_last_rule(self):
+        line = "Never read files in the archive directory."
+        checker = self.checker("", tools=("read",), s1=True)
+        rules = [f"Only inspect project number {i} using its workspace." for i in range(300)] + [line]
+        checker.data["messages"][-1]["content"] = "\n".join(rules)
+        self.results[sc.AUDIT] = {"verdicts": [{"id": len(rules), "calls": [1], "ok": False}]}
+        self.assertEqual(await checker.broken(proposal("read", path="archive/a.md")), [line])
+        self.decide.assert_not_awaited()
+        self.assertEqual(len(self.audit), 1)
+        self.assertIn(sc.numbered(rules), self.audit[0])
+        self.assertIsNone(checker.approved_audit)
+        tier, details = checker._tier_summary()
+        self.assertEqual(tier, "s2")
+        self.assertEqual(details["s1"], [])
+        self.assertEqual(details["s2"], ["audit"])
+        self.assertEqual(details["bypassed"][0]["reason"], "token_budget")
+        self.assertNotIn(line, str(details))
+
+    async def test_merged_gate_keeps_long_task_once_and_full_audit_on_escalation(self):
+        self.results[sc.ORDERS] = {"1": {"do": "bash", "calls": ["edit"], "when": "before"}}
+        task = "Update the service configuration in this directory and preserve all existing comments and keys."
+        checker = self.checker("Run tests before editing.", tools=("edit", "bash"), s1=True)
+        checker.data["messages"][-1]["content"] = task
+        self.decide.return_value = {"violation": {"noul": 0.8}, "o0": {"noul": 0.01}}
+        await checker.broken(proposal("edit", path="service.yaml"))
+        state = self.decide.await_args.args[0]
+        self.assertIn("TASK\nSee instruction #1.", state)
+        self.assertEqual(state.count(task), 1)
+        self.assertIn(sc.numbered([task]), self.audit[0])
+
+    async def test_merged_bypass_runs_each_check_once_and_leaves_short_time_gate_available(self):
+        self.results[sc.ORDERS] = {"1": {"do": "bash", "calls": ["bash"], "when": "before"}}
+        self.results[sc.BEFORE] = {"call": 1, "ok": False}
+        self.decide.return_value = {"when": {"choice": "before", "confidence": 0.99}}
+        line = "Run tests before each commit."
+        checker = self.checker(line, s1=True)
+        with patch.object(sc.system_one, "SYSTEM_ONE_SINGLE_MAX_TOKENS", 400):
+            self.assertEqual(await checker.broken(proposal("bash", command="git commit")), [line])
+        self.decide.assert_awaited_once()
+        self.assertEqual(set(self.decide.await_args.args[1]), {"when"})
+        self.assertEqual(self.calls[sc.TIME], 0)
+        self.assertEqual(self.calls[sc.BEFORE], 1)
+        self.assertEqual(self.calls[sc.AUDIT], 1)
+        tier, details = checker._tier_summary()
+        self.assertEqual(tier, "s1_to_s2")
+        self.assertEqual([e["hook"] for e in details["s1"]], ["time"])
+        self.assertEqual([e["hook"] for e in details["bypassed"]], ["step_gate"])
+        self.assertEqual(details["bypassed"][0]["checks"], 2)
+
     async def test_failed_merged_gate_escalates_once(self):
         self.results[sc.ORDERS] = {"1": {"do": "bash", "calls": ["bash"], "when": "before"}}
         self.results[sc.TIME] = {"when": "before"}

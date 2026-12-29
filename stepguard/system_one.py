@@ -8,8 +8,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import urllib.request
+
+from .config import SystemOneConfig
 
 try:
     import httpx
@@ -31,6 +34,9 @@ SYSTEM_ONE_GATE_ORDERS = True
 SYSTEM_ONE_GATE_ANSWERS = True
 SYSTEM_ONE_ROUTE_SKILLS = True
 SYSTEM_ONE_CLASSIFY_TIME = True
+SYSTEM_ONE_ADAPTIVE_ROUTING = SystemOneConfig.adaptive_routing
+SYSTEM_ONE_SINGLE_MAX_TOKENS = SystemOneConfig.single_max_tokens
+SYSTEM_ONE_BATCH_MAX_TOKENS = SystemOneConfig.batch_max_tokens
 
 _CLIENT = None
 
@@ -171,8 +177,58 @@ async def decide(
         return None
 
 
-async def _call_decider(decider, state, questions) -> tuple[dict | None, dict]:
+# Approximate the deployed Nemotron template locally. A remote tokenization
+# request would cost a round trip even on steps routed directly to System-2.
+_PIECES = re.compile(r"[A-Za-z]{1,9}|[0-9]{1,3}|[^\s]|\n")
+
+
+def _text_tokens(text: str) -> int:
+    # Prose averages ~4.5 characters/token. Count short words, punctuation
+    # and digit groups separately for dense paths, code and tool arguments.
+    extra_bytes = len(text.encode("utf-8", errors="replace")) - len(text)
+    prose = (2 * len(text) + 8) // 9 + (extra_bytes + 1) // 2
+    if prose > SYSTEM_ONE_BATCH_MAX_TOKENS:
+        return prose
+    return max(prose, len(_PIECES.findall(text)))
+
+
+def _question_tokens(question: dict) -> int:
+    # Fixed instructions and delimiters in the server's decision template.
+    criteria = question.get("criteria", {})
+    labels = sum(4 + _text_tokens(key) + _text_tokens(value) for key, value in criteria.items())
+    return 100 + _text_tokens(question.get("instructions", "")) + labels
+
+
+def _routing_meta(state, questions: dict, checks: int) -> dict:
+    state_tokens = _text_tokens(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
+    # /v1/systemone repeats the state for each question in its usage and
+    # prefill work, even though the client sends it once.
+    costs = [state_tokens + _question_tokens(q) for q in questions.values()]
+    single = SYSTEM_ONE_SINGLE_MAX_TOKENS
+    # Additional independent generative checks can run concurrently, so
+    # credit half a single-check budget per additional call avoided.
+    if checks:
+        estimate = sum(costs)
+        limit = min(SYSTEM_ONE_BATCH_MAX_TOKENS, single + (checks - 1) * single // 2)
+    else:
+        # Cache verification is a second opinion with no cheaper substitute.
+        # Only guard its per-question context size.
+        estimate, limit = max(costs), SYSTEM_ONE_BATCH_MAX_TOKENS
+    meta = {"estimated_tokens": estimate, "limit_tokens": limit, "checks": checks}
+    if estimate > limit:
+        meta.update(outcome="bypass", reason="token_budget")
+    return meta
+
+
+async def _call_decider(decider, state, questions, *, checks=1) -> tuple[dict | None, dict]:
+    """Return answers and trace fields. Missing answers carry an explicit bypass or error outcome."""
     meta: dict = {}
+    if SYSTEM_ONE_ADAPTIVE_ROUTING:
+        meta = _routing_meta(state, questions, checks)
+        if meta.get("outcome") == "bypass":
+            logger.info("system_one=bypass reason=token_budget estimated_tokens=%d limit_tokens=%d checks=%d",
+                        meta["estimated_tokens"], meta["limit_tokens"], checks)
+            return None, meta
     t0 = time.monotonic()
     if decider is None:
         answers = await decide(state, questions, meta_out=meta)
@@ -180,6 +236,8 @@ async def _call_decider(decider, state, questions) -> tuple[dict | None, dict]:
         answers = await decider(state, questions)
     if "ms" not in meta:
         meta["ms"] = int(round((time.monotonic() - t0) * 1000))
+    if not answers:
+        meta["outcome"] = "error"
     return answers, meta
 
 
@@ -228,7 +286,7 @@ async def gate_audit(
     answers, meta = await _call_decider(decider, audit_body, questions)
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "audit_gate", "outcome": "error", **meta})
+            telemetry.append({"hook": "audit_gate", **meta})
         return None
     p_viol = _parse_noul(answers.get("violation"))
     if p_viol is None:
@@ -328,10 +386,12 @@ async def gate_step(
                 },
             }
 
-    answers, meta = await _call_decider(decider, state, questions)
+    checks = int(do_audit) + (len(order_items) if do_orders else 0)
+    hook = "step_gate" if do_audit and do_orders else ("audit_gate" if do_audit else "order_gate")
+    answers, meta = await _call_decider(decider, state, questions, checks=checks)
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "step_gate", "outcome": "error", **meta})
+            telemetry.append({"hook": hook, **meta})
         return None, None
 
     audit_passed: bool | None = None
@@ -353,7 +413,7 @@ async def gate_step(
             order_out[qid] = (prob is not None and prob <= cap)
 
     if telemetry is not None:
-        ev: dict = {"hook": "step_gate" if (do_audit and do_orders) else ("audit_gate" if do_audit else "order_gate"), "cap": round(cap, 3), **meta}
+        ev: dict = {"hook": hook, "cap": round(cap, 3), **meta}
         if do_audit and p_viol is not None:
             ev["p_viol"] = round(p_viol, 3)
             if has_shell and p_shell is not None:
@@ -420,7 +480,7 @@ async def route_skill(
     answers, meta = await _call_decider(decider, {"task": task[:2000]}, questions)
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "skill_route", "outcome": "error", **meta})
+            telemetry.append({"hook": "skill_route", **meta})
         return None
     parsed = _parse_choice(answers.get("skill"))
     if parsed is None:
@@ -503,7 +563,7 @@ async def classify_time(
     answers, meta = await _call_decider(decider, f"{given}\n\n{claim}", questions)
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "time", "outcome": "error", **meta})
+            telemetry.append({"hook": "time", **meta})
         return None
     parsed = _parse_choice(answers.get("when"))
     if parsed is None:
@@ -575,10 +635,10 @@ async def gate_orders(
                 "false": "The rule is satisfied, does not apply to the proposed calls, or an exception holds.",
             },
         }
-    answers, meta = await _call_decider(decider, state, questions)
+    answers, meta = await _call_decider(decider, state, questions, checks=len(items))
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "order_gate", "outcome": "error", "total": len(items), **meta})
+            telemetry.append({"hook": "order_gate", "total": len(items), **meta})
         return None
     out = {}
     max_prob = 0.0
@@ -637,7 +697,7 @@ async def gate_answer(
     answers, meta = await _call_decider(decider, state, questions)
     if not answers:
         if telemetry is not None:
-            telemetry.append({"hook": "answer_gate", "outcome": "error", "total": len(files), **meta})
+            telemetry.append({"hook": "answer_gate", "total": len(files), **meta})
         return None
     out = {}
     max_prob = 0.0
@@ -707,7 +767,7 @@ async def verify_rules(
         questions[qid] = {"type": "noul", "instructions": instr, "criteria": criteria}
     if not questions:
         return None
-    answers, meta = await _call_decider(decider, f"INSTRUCTIONS\n{lines_block}", questions)
+    answers, meta = await _call_decider(decider, f"INSTRUCTIONS\n{lines_block}", questions, checks=0)
     if not answers:
         return None
     out: dict[str, bool | None] = {}
