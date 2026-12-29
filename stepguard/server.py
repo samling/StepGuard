@@ -44,6 +44,9 @@ def configure_system_one(cfg: AppConfig):
     system_one.SYSTEM_ONE_GATE_ANSWERS = s1.gate_answers
     system_one.SYSTEM_ONE_ROUTE_SKILLS = s1.route_skills
     system_one.SYSTEM_ONE_CLASSIFY_TIME = s1.classify_time
+    system_one.SYSTEM_ONE_ADAPTIVE_ROUTING = s1.adaptive_routing
+    system_one.SYSTEM_ONE_SINGLE_MAX_TOKENS = s1.single_max_tokens
+    system_one.SYSTEM_ONE_BATCH_MAX_TOKENS = s1.batch_max_tokens
 
 
 def build_storage(cfg: AppConfig) -> Storage:

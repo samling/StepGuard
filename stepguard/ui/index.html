@@ -633,9 +633,16 @@ function badgeFor(r) {
   return `<span class="badge b-pass">PASS</span>`;
 }
 
+function routeBudget(ev) {
+  return `${fmtNum(ev.estimated_tokens)} estimated tokens · limit ${fmtNum(ev.limit_tokens)} · ${ev.checks} ${ev.checks === 1 ? "check" : "checks"}`;
+}
+
 function tierSummaryText(r) {
   const details = r.tier_details || {};
   const parts = [];
+  for (const ev of details.bypassed || []) {
+    parts.push(`${ev.hook} skipped System-1 (${routeBudget(ev)})`);
+  }
   for (const ev of details.s1 || []) {
     const bits = [];
     if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
@@ -675,8 +682,9 @@ function tierBadge(r, hideEmpty = false) {
 function renderTierBreakdown(t) {
   const details = t.tier_details || {};
   const s1 = details.s1 || [];
+  const bypassed = details.bypassed || [];
   const s2 = details.s2 || [];
-  if (!s1.length && !s2.length) return "";
+  if (!s1.length && !s2.length && !bypassed.length) return "";
   const formatSignal = (ev) => {
     const bits = [];
     if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
@@ -686,11 +694,14 @@ function renderTierBreakdown(t) {
     if (ev.chosen != null) bits.push(`choice=${ev.chosen} (p=${ev.prob ?? "—"})`);
     if (ev.cap != null) bits.push(`cap=${ev.cap}`);
     if (ev.floor != null) bits.push(`floor=${ev.floor}`);
+    if (ev.estimated_tokens != null) bits.push(routeBudget(ev));
     if (ev.error) bits.push(`error=${ev.error}`);
     return bits.join(" · ") || "—";
   };
   const outcomeClass = (o) => o === "pass" ? "b-pass" : o === "error" ? "b-err" : "b-over";
   return `<h4>Check Tier Breakdown</h4>
+    ${bypassed.map(ev => `<div>${esc(ev.hook)} skipped System-1 · ${esc(routeBudget(ev))}</div>`).join("")}
+    ${details.shadow ? `<div>Shadow audit · ${esc(details.shadow.outcome)} · ${fmtMs(details.shadow.ms)} · ${fmtNum(details.shadow.prompt_tokens)} input tokens</div>` : ""}
     ${s1.length ? `<table>
       <thead><tr><th>System-1 Hook</th><th>Outcome</th><th>Signal</th><th class="num">Prompt Tok</th><th class="num">Latency</th></tr></thead>
       <tbody>${s1.map((ev) => `<tr>
@@ -814,8 +825,9 @@ function renderKPIs(s) {
   const hiddenPct = totalTok ? ((s.tokens.hidden_retry / totalTok) * 100).toFixed(1) + "%" : "0%";
   const tiers = s.tiers || { local: 0, s1: 0, s1_to_s2: 0, s2: 0, s1_fast_pass_rate: null };
   const s1Gated = (tiers.s1 || 0) + (tiers.s1_to_s2 || 0);
-  const tierVal = tiers.s1_fast_pass_rate != null ? fmtPct(tiers.s1_fast_pass_rate) : (tiers.local ? "100.0%" : (tiers.s2 ? "0.0%" : "—"));
+  const tierVal = tiers.s1_fast_pass_rate != null ? fmtPct(tiers.s1_fast_pass_rate) : "—";
   const tierParts = [];
+  if (s1Gated) tierParts.push(`${fmtNum(tiers.s1_fast_passes)} clean / ${fmtNum(s1Gated)} gated`);
   if (tiers.local) tierParts.push(`${fmtNum(tiers.local)} Local`);
   tierParts.push(`${fmtNum(tiers.s1)} S1`, `${fmtNum(tiers.s1_to_s2)} S1→S2`, `${fmtNum(tiers.s2)} S2`);
   const tierSub = (s1Gated || tiers.s2 || tiers.local) ? tierParts.join(" · ") : "No tier-tracked checks yet";
@@ -824,10 +836,15 @@ function renderKPIs(s) {
     { label: "System-1 Fast-Pass", val: tierVal, sub: tierSub, color: "var(--teal)" },
     { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} held`, color: "var(--red)" },
     { label: "Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
-    { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p90 ${fmtMs(s.check_ms.p90)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
+    { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p95 ${fmtMs(s.check_ms.p95)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
     { label: "Cache Entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} active`, color: "var(--green)" },
     { label: "Tokens (Main / Hid / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hid ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
   ];
+  const shadow = s.shadow;
+  if (shadow && (shadow.clear || shadow.flagged || shadow.errors)) {
+    cards.push({ label: "Shadow Audits", val: fmtNum(shadow.clear + shadow.flagged),
+      sub: `${fmtNum(shadow.flagged)} flagged · ${fmtNum(shadow.errors)} errors`, color: "var(--blue)" });
+  }
   document.getElementById("kpi-grid").innerHTML = cards.map((c) => `
     <div class="card">
       <div class="kpi-label">${c.label}</div>

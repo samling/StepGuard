@@ -1,7 +1,9 @@
 """End-to-end ASGI tests for StepGuard inference proxy (:4010) covering Chat & Responses APIs."""
 
+import asyncio
 import json
 import unittest
+from unittest.mock import patch
 import httpx
 
 from stepguard import __version__, step_check
@@ -149,6 +151,53 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
         app = create_proxy_app(cfg, self.storage, upstream)
         return app, upstream, mock_http
 
+    async def test_shadow_audit_cannot_delay_or_change_response(self):
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        calls = []
+
+        async def handler(req):
+            body = json.loads(req.content)
+            calls.append(body["model"])
+            if body["model"] == "lite-cls":
+                entered.set()
+                await release.wait()
+                return httpx.Response(200, json={
+                    "choices": [{"message": {"content": '{"verdicts":[{"id":1,"ok":false}]}'}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 7},
+                })
+            return httpx.Response(200, json=_chat_completion("first", calls=[("read", {"path": "file"})]))
+
+        app, upstream, mock_http = self._make_app(handler)
+        self.addAsyncCleanup(mock_http.aclose)
+        self.addAsyncCleanup(upstream.aclose)
+        request = {"model": "main", "messages": [{"role": "user", "content": "Inspect the project."}],
+                   "tools": CHAT_TOOLS}
+        with (
+            patch.object(step_check.system_one, "enabled", return_value=True),
+            patch.object(step_check.system_one, "gate_audit", return_value=True),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sg") as client:
+                await client.post("/v1/chat/completions", json=request)
+                self.assertEqual(calls, ["main"])
+                proxy = next(r.endpoint.__self__ for r in app.routes if r.path == "/v1/models")
+                proxy.config.system_one.shadow_audit_rate = 1
+                response = await asyncio.wait_for(client.post("/v1/chat/completions", json=request), 1)
+                self.assertEqual(response.json()["id"], "first")
+                await asyncio.wait_for(entered.wait(), 1)
+                tid = self.storage.list_traces()[0]["id"]
+                # A full shadow worker drops a sample rather than queueing it.
+                await client.post("/v1/chat/completions", json=request)
+                self.assertEqual(calls.count("lite-cls"), 1)
+                release.set()
+                await asyncio.gather(*proxy.shadow_tasks)
+        row = self.storage.get_trace(tid)
+        self.assertEqual(row["broken_count"], 0)
+        self.assertEqual(row["classifier_calls"], 0)
+        self.assertEqual(row["tier_details"]["shadow"]["outcome"], "flagged")
+        self.assertEqual(row["tier_details"]["shadow"]["prompt_tokens"], 100)
+        self.assertEqual(self.storage.summary()["shadow"], {"clear": 0, "flagged": 1, "errors": 0})
+
     async def test_health_models_and_route_errors(self):
         def handler(req: httpx.Request):
             if req.url.path == "/v1/models":
@@ -210,7 +259,7 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
             # Request 3, attempt 1 -> bash(cat) again in same task -> now allowed without retry!
             _chat_completion(
                 "chat-3",
-                calls=[("bash", {"command": "cat other.py"})],
+                calls=[("bash", {"command": "cat app.py"})],
                 usage={"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140},
             ),
         ]
