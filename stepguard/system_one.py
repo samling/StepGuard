@@ -668,11 +668,11 @@ async def verify_rules(
     *,
     min_prob: float = 0.35,
     decider=None,
-) -> dict[str, bool] | None:
+) -> dict[str, bool | None] | None:
     """Second-opinion System-1 verification on non-empty extracted rules before writing to shared cache.
 
     `items` is a list of `(qid, line_text, extracted_item)`.
-    Returns `{qid: True (keep) | False (reject hallucination)}` or None if unavailable (fail open).
+    Returns `{qid: True (keep) | False (reject) | None (unverified)}` or None if unavailable (fail open).
     """
     if (not enabled() and decider is None) or not items:
         return None
@@ -710,12 +710,12 @@ async def verify_rules(
     answers, meta = await _call_decider(decider, f"INSTRUCTIONS\n{lines_block}", questions)
     if not answers:
         return None
-    out: dict[str, bool] = {}
+    out: dict[str, bool | None] = {}
     for qid in questions:
         prob = _parse_noul(answers.get(qid))
         # Fail open per item if score could not be parsed.
-        out[qid] = True if prob is None else (prob >= min_prob)
-    kept = sum(out.values())
+        out[qid] = None if prob is None else (prob >= min_prob)
+    kept = sum(value is not False for value in out.values())
     logger.info(
         "system_one=verify_rules kind=%s total=%d kept=%d dropped=%d min_prob=%.2f ms=%d",
         kind, len(out), kept, len(out) - kept, min_prob, meta.get("ms", 0),

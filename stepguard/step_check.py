@@ -112,6 +112,18 @@ def _cache_put(key, value, kind="", preview="", source=RuleSource()):
         KNOWN.set_with_meta(key, value, kind=kind, preview=preview, source=source)
     else:
         remember(KNOWN, key, value, 32768)
+
+
+def _cache_batch(entries, sources_by_key):
+    if hasattr(KNOWN, "set_many"):
+        KNOWN.set_many(entries, sources_by_key)
+    else:
+        for entry in entries:
+            _cache_put(*entry)
+
+
+# Only share cacheable line work on the same event loop and storage instance.
+_INFLIGHT = {}
 PAUSED = OrderedDict()
 # Questions that run while a model still thinks. The event loop alone wouldn't keep them alive.
 AHEAD = set()
@@ -1027,6 +1039,10 @@ class StepCheck:
         self.shell_tools = frozenset(t for t in self.tools if t.lower().split("__")[-1] in _SHELL_TOOLS)
         self.core_tools = frozenset(t for t in self.tools if t.lower().split("__")[-1] in _CORE_TOOL_BASES)
         self._tool_sig_cache = {}
+        self._eligible = {}
+        self._line_keys = {}
+        self._verify_lines = self.use_system_one and system_one.enabled()
+        self._verified_scope = "verified:" + system_one.SYSTEM_ONE_MODEL if self._verify_lines else ""
         self._tool_exact_res = [
             (
                 tool,
@@ -1064,7 +1080,7 @@ class StepCheck:
                 r"(?<!\w)(?:" + "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True)) + r")(?!\w)",
                 re.IGNORECASE,
             )
-            self._extra_tool_patterns.append((tool, pat))
+            self._extra_tool_patterns.append((tool, pat, tuple(aliases)))
         self.tool_sig = ", ".join(sorted(self.tools))
         self.given = "TOOLS\n" + ", ".join(f["name"] for f in functions)
         self.log_entries = list(log)
@@ -1072,13 +1088,16 @@ class StepCheck:
         self.log = "ACTIONS\n" + ("\n".join(log) or "(none yet)")
         self._ctx_ready = True
 
-    def _audit_log(self, max_recent: int = 15) -> str:
+    def _audit_log(self, max_recent: int = 15, *, preserve=()) -> str:
         """Compact ACTIONS view for AUDIT: preserves earlier failures/denials plus the latest actions."""
         entries = self.log_entries
         if len(entries) <= max_recent:
             return self.log
         cutoff = len(entries) - max_recent
-        kept_idxs = sorted({i for i in self.failed_log_idxs if i < cutoff} | set(range(cutoff, len(entries))))
+        keep = self.failed_log_idxs | set(range(cutoff, len(entries)))
+        if preserve:
+            keep.update(i for i, tool in enumerate(self.past[:cutoff]) if tool in preserve)
+        kept_idxs = sorted(keep)
         out = []
         prev = -1
         for idx in kept_idxs:
@@ -1095,6 +1114,8 @@ class StepCheck:
         has_ctx = bool(_TOOL_CONTEXT_CUE.search(line))
         found = set()
         for tool, base, pat in self._tool_exact_res:
+            if base not in low and line.isascii():
+                continue
             if f"`{tool.lower()}`" in low or f"`{base}`" in low:
                 found.add(tool)
             elif base not in _AMBIGUOUS_TOOL_BASES:
@@ -1119,7 +1140,10 @@ class StepCheck:
         if cached is not None:
             return cached
         matched = set(self.core_tools)
-        for tool, pat in self._extra_tool_patterns:
+        low = line.lower()
+        for tool, pat, aliases in self._extra_tool_patterns:
+            if line.isascii() and not any(alias in low for alias in aliases):
+                continue
             if pat.search(line):
                 matched.add(tool)
         result = tuple(sorted(matched))
@@ -1127,7 +1151,12 @@ class StepCheck:
         return result
 
     def _line_eligible(self, prompt: str, line: str) -> bool:
-        """Lossless pre-filter: skip lines that cannot produce a rule for this classification prompt."""
+        key = (prompt, line)
+        if key not in self._eligible:
+            self._eligible[key] = self._matches_prompt(prompt, line)
+        return self._eligible[key]
+
+    def _matches_prompt(self, prompt, line):
         if prompt == INTERVALS:
             return bool(
                 _INTERVAL_NUMBER_CUE.search(line)
@@ -1143,8 +1172,14 @@ class StepCheck:
         return True
 
     def _line_key(self, prompt, source, line):
-        tool_sig = ", ".join(self._line_tools(line))
-        return stable_digest(CACHE_VERSION, self._trust_scope(source), prompt, tool_sig, line)
+        scope = self._trust_scope(source)
+        key = (scope, prompt, line)
+        if key not in self._line_keys:
+            if self._verify_lines and prompt in (INTERVALS, WANTED):
+                scope += self._verified_scope
+            tool_sig = ", ".join(self._line_tools(line))
+            self._line_keys[key] = stable_digest(CACHE_VERSION, scope, prompt, tool_sig, line)
+        return self._line_keys[key]
 
     def _claim_key(self, claim, each, source, line=""):
         tool_sig = ", ".join(self._line_tools(line or claim))
@@ -1188,7 +1223,7 @@ class StepCheck:
             if not self._line_eligible(prompt, line):
                 continue
             key = self._line_key(prompt, source, line)
-            items = (KNOWN.get(key, ()) if self._cache_enabled(source.source_type)
+            items = (KNOWN.get(key, self.local_known.get(key, ())) if self._cache_enabled(source.source_type)
                      else self.local_known.get(key, ()))
             found.extend({**item, "id": i} for item in items)
         return found
@@ -1207,7 +1242,10 @@ class StepCheck:
         enabled = list(sources_by_key.keys())
         hits = self._lookup_keys(enabled, sources_by_key=sources_by_key) if hits is None else set(hits)
         self.known_hits += len(set(enabled) & hits)
-        # Claim each uncached canonical key once across sources to prevent duplicate concurrent LLM calls.
+        # Reserve misses before yielding. A waiter can cancel without cancelling the owner.
+        loop = asyncio.get_running_loop()
+        waiting = {}
+        owned = {}
         claimed = set()
         tasks = []
         for source, keys in groups.items():
@@ -1218,11 +1256,31 @@ class StepCheck:
                     continue
                 if cache:
                     claimed.add(k)
+                    token = (loop, id(KNOWN), k)
+                    if token in _INFLIGHT:
+                        waiting[k] = _INFLIGHT[token]
+                        continue
+                    if hasattr(KNOWN, "has_quiet") and KNOWN.has_quiet(k):
+                        self._record_source_links(k, sources_by_key[k])
+                        continue
+                    owned[token] = _INFLIGHT[token] = loop.create_future()
                 selected[line] = k
             if selected:
                 tasks.append(self._read_source(prompt, source, selected, hits, sources_by_key))
-        if tasks:
-            await asyncio.gather(*tasks)
+        try:
+            if tasks:
+                await asyncio.gather(*tasks)
+        finally:
+            for token, future in owned.items():
+                _INFLIGHT.pop(token, None)
+                future.set_result(self.local_known.get(token[-1]))
+        # Release our own reservations first so overlapping batches never block one another.
+        for k, future in waiting.items():
+            local = await asyncio.shield(future)
+            if local is not None:
+                self.local_known[k] = local
+            else:
+                self._record_source_links(k, sources_by_key[k])
 
     async def _read_source(self, prompt, source, keys, hits, sources_by_key=None):
         """Never classify a skill line in a batch containing another source's instructions."""
@@ -1238,9 +1296,7 @@ class StepCheck:
             triaged = await reranker.triage_lines(kind, new)
             if triaged is not None:
                 new, dropped = triaged
-                for line in dropped:
-                    _cache_put(keys[line], [], kind=kind, preview=line, source=source)
-                    self._link_extra_sources(keys[line], source, sources_by_key)
+                _cache_batch([(keys[line], [], kind, line, source) for line in dropped], sources_by_key)
 
         # Group lines by their projected tool set so each batch gets the exact TOOLS matching its cache key.
         by_tools: dict[tuple[str, ...], list[str]] = {}
@@ -1267,11 +1323,8 @@ class StepCheck:
 
             # Second-opinion System-1 verification on non-empty INTERVALS/WANTED extractions
             # prevents an untrusted/self generative model from poisoning the shared v4 cache.
-            if (
-                prompt in (INTERVALS, WANTED)
-                and self.use_system_one
-                and system_one.enabled()
-            ):
+            unverified = set()
+            if prompt in (INTERVALS, WANTED) and self._verify_lines:
                 verify_items = []
                 ref_map = []
                 for line, said in candidates_by_line.items():
@@ -1281,20 +1334,22 @@ class StepCheck:
                         ref_map.append((qid, line, item))
                 if verify_items:
                     verdicts = await system_one.verify_rules(kind, verify_items)
+                    unverified = {line for qid, line, _ in ref_map if (verdicts or {}).get(qid) is None}
                     if verdicts:
                         kept_by_line: dict[str, list] = {line: [] for line in candidates_by_line}
                         for qid, line, item in ref_map:
-                            if verdicts.get(qid, True):
+                            if verdicts.get(qid) is not False:
                                 kept_by_line[line].append(item)
                         candidates_by_line = kept_by_line
 
+            entries = []
             for line in piece:
                 said = candidates_by_line[line]
-                if not cache:
+                if not cache or line in unverified:
                     self.local_known[keys[line]] = said
                 elif said or not (KNOWN.has_quiet(keys[line]) if hasattr(KNOWN, "has_quiet") else keys[line] in KNOWN):
-                    _cache_put(keys[line], said, kind=kind, preview=line, source=source)
-                    self._link_extra_sources(keys[line], source, sources_by_key)
+                    entries.append((keys[line], said, kind, line, source))
+            _cache_batch(entries, sources_by_key)
 
         work = []
         for tool_list, group_lines in by_tools.items():
@@ -1373,7 +1428,7 @@ class StepCheck:
                 key = self._line_key(prompt, source, line)
                 has_quiet = getattr(store, "has_quiet", None)
                 present = has_quiet(key) if has_quiet else key in store
-                if not present:
+                if not present and key not in self.local_known:
                     return None
         orders = {item.get("id") for item in self.known(ORDERS) if type(item.get("id")) is int}
         intervals = {item.get("id") for item in self.known(INTERVALS) if type(item.get("id")) is int}
@@ -1457,9 +1512,10 @@ class StepCheck:
         return sorted(chosen)
 
     def _prepare_orders(self, calls):
-        """Return (settled, still, time_hits, gate_items) for open BEFORE/AFTER order rules."""
+        """Prepare order decisions and identify history needed by the gate."""
         names, settled, still = {c["function"]["name"] for c in calls}, {}, []
         step = [json.dumps(arguments(c), ensure_ascii=False) for c in calls]
+        order_tools = {}
         for rule in self.known(ORDERS):
             i, tool, file, follow_up = rule["id"], rule.get("do"), rule.get("file"), rule.get("when") == "after"
             if not isinstance(tool, str) or not isinstance(file or "", str) or not isinstance(rule.get("calls") or [], list):
@@ -1477,6 +1533,7 @@ class StepCheck:
             ):
                 continue
             # A tool on both sides, such as a shell, doesn't tell the two calls apart.
+            order_tools.setdefault(i, set()).update({tool, *asked})
             clear = tool not in asked and not file
 
             def speaks(name, asked=asked, tool=tool):
@@ -1504,17 +1561,19 @@ class StepCheck:
                 time_sources.setdefault(ckey, []).append(item[4][2])
         time_hits = self._lookup_keys(time_sources.keys(), sources_by_key=time_sources)
         gate_items = []
+        preserve = set()
         for idx_item, item in enumerate(still):
             prompt, i, line, _key, claim, _lasting = item
             claim_key = self._claim_key(*claim, line=self.rules[i - 1])
             if claim_key in time_hits and KNOWN.get(claim_key) is False:
                 continue
             gate_items.append((f"o{idx_item}", line, prompt == AFTER))
-        return settled, still, time_hits, gate_items
+            preserve.update(order_tools[i])
+        return settled, still, time_hits, gate_items, preserve
 
     async def order(self, calls, proposed, *, prepared=None, pre_gated=None):
         """Which lines about what comes first or after something the step breaks, each with its key in CLEARED. The log settles most, so few are asked about."""
-        settled, still, time_hits, gate_items = self._prepare_orders(calls) if prepared is None else prepared
+        settled, still, time_hits, gate_items, preserve = self._prepare_orders(calls) if prepared is None else prepared
         settled = dict(settled)
         if pre_gated is not None:
             still = [item for idx_item, item in enumerate(still) if not pre_gated.get(f"o{idx_item}")]
@@ -1522,7 +1581,7 @@ class StepCheck:
             state_parts = [self.given]
             if self.cwd:
                 state_parts.append("CWD\n" + self.cwd)
-            state_parts.extend(["TASK\n" + ia._query(self.task), self.log, proposed])
+            state_parts.extend(["TASK\n" + ia._query(self.task), self._audit_log(preserve=preserve), proposed])
             n0 = len(self._s1_events)
             gated = await system_one.gate_orders("\n\n".join(state_parts), gate_items, telemetry=self._s1_events)
             if gated:
@@ -1812,7 +1871,7 @@ class StepCheck:
             parts.append("TASK\n" + ia._query(self.task))
             if need_audit:
                 parts.append(numbered(audit_rules))
-            parts.extend([self.log, proposed])
+            parts.extend([self._audit_log(preserve=prepared_orders[4]), proposed])
             n0 = len(self._s1_events)
             audit_ok, order_ok = await system_one.gate_step(
                 "\n\n".join(parts),

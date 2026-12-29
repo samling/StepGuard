@@ -259,44 +259,52 @@ class KnownCache:
         self._put(key, value, *self._meta.get(key, ("", "", RuleSource())))
 
     def _put(self, key, value, kind, preview, source):
-        now = time.time()
-        clean_preview = " ".join(str(preview or "").split())[:200]
+        self.set_many([(key, value, kind, preview, source)])
+
+    def set_many(self, entries, sources_by_key=None):
+        """Persist one classifier batch, including provenance and evictions, atomically."""
+        if not entries:
+            return
         with self._lock:
-            self._mem[key] = value
-            self._mem.move_to_end(key)
-            self._meta[key] = (kind, clean_preview, source)
-            new_links = self._collect_new_links_locked([(key, source)])
-            evicted = []
+            rows, links, evicted = [], [], []
+            for key, value, kind, preview, source in entries:
+                clean_preview = " ".join(str(preview or "").split())[:200]
+                self._mem[key] = value
+                self._mem.move_to_end(key)
+                self._meta[key] = (kind, clean_preview, source)
+                sources = (sources_by_key or {}).get(key) or [source]
+                links.extend(self._collect_new_links_locked((key, src) for src in sources))
+                rows.append((key, value, kind, clean_preview, time.time(), source.source_type,
+                             source.role, source.skill, source.source_path, source.version))
             while len(self._mem) > self.capacity:
                 old_k, _ = self._mem.popitem(last=False)
                 self._meta.pop(old_k, None)
                 self._source_links.pop(old_k, None)
-                evicted.append(old_k)
+                evicted.append((old_k,))
             conn = self._conn_fn()
-            if conn is not None:
-                try:
-                    raw = json.dumps(value, ensure_ascii=False)
-                    conn.execute(
+            if conn is None:
+                return
+            try:
+                with conn:
+                    conn.executemany(
                         """INSERT INTO known_cache
                            (key, value, kind, preview, touched, source_type, role, skill, source_path, version)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(key) DO UPDATE SET value=excluded.value, kind=excluded.kind,
                            preview=excluded.preview, touched=excluded.touched""",
-                        (key, raw, kind, clean_preview, now, source.source_type, source.role,
-                         source.skill, source.source_path, source.version),
+                        ((key, json.dumps(value, ensure_ascii=False), *rest) for key, value, *rest in rows),
                     )
-                    if new_links:
+                    if links:
                         conn.executemany(
                             "INSERT OR IGNORE INTO known_cache_sources "
                             "(key, source_type, role, skill, source_path) VALUES (?, ?, ?, ?, ?)",
-                            new_links,
+                            links,
                         )
                     if evicted:
-                        conn.executemany("DELETE FROM known_cache WHERE key = ?", [(k,) for k in evicted])
-                        conn.executemany("DELETE FROM known_cache_sources WHERE key = ?", [(k,) for k in evicted])
-                    conn.commit()
-                except (sqlite3.Error, TypeError, ValueError) as exc:
-                    logger.warning("known_cache=write_failed cause=%s", type(exc).__name__)
+                        conn.executemany("DELETE FROM known_cache WHERE key = ?", evicted)
+                        conn.executemany("DELETE FROM known_cache_sources WHERE key = ?", evicted)
+            except (sqlite3.Error, TypeError, ValueError) as exc:
+                logger.warning("known_cache=write_failed cause=%s", type(exc).__name__)
 
     def move_to_end(self, key, last=True):
         with self._lock:

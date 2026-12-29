@@ -100,3 +100,74 @@ class GuardRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.decide.await_args.args[1]), {"violation", "shell_replaceable", "o0"})
         for prompt in (sc.AUDIT, sc.BEFORE, sc.TIME):
             self.assertEqual(self.calls[prompt], 1)
+
+    async def test_concurrent_misses_share_work_and_batch_writes(self):
+        rules = "\n".join(f"Use read instead of bash for record {i}." for i in range(60))
+        checkers = [self.checker(rules) for _ in range(6)]
+        for checker in checkers:
+            checker.context()
+        sql = []
+        self.store._conn.set_trace_callback(sql.append)
+        await asyncio.gather(*(c.read(sc.WANTED) for c in checkers))
+        self.assertEqual(self.calls[sc.WANTED], 1)
+        self.assertEqual(len(self.store.known), 60)
+        # One lookup transaction per checker, one transaction for the entire result.
+        self.assertEqual(sql.count("COMMIT"), 7)
+        self.assertFalse(sc._INFLIGHT)
+        self.store.known.reload()
+        self.assertEqual(len(self.store.known), 60)
+
+    async def test_cancelling_waiter_does_not_cancel_shared_classification(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def classify(prompt, body):
+            started.set()
+            await release.wait()
+            return await self.classify(prompt, body)
+
+        checks = [self.checker("Use read instead of bash.") for _ in range(3)]
+        for c in checks:
+            c.context()
+            c.classify = classify
+        owner = asyncio.create_task(checks[0].read(sc.WANTED))
+        await asyncio.wait_for(started.wait(), 1)
+        waiting = [asyncio.create_task(c.read(sc.WANTED)) for c in checks[1:]]
+        await asyncio.sleep(0)
+        waiting[0].cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting[0]
+        release.set()
+        await asyncio.gather(owner, waiting[1])
+        self.assertEqual(self.calls[sc.WANTED], 1)
+        self.assertFalse(sc._INFLIGHT)
+
+    async def test_verification_failure_stays_local_and_retries(self):
+        line = "Use read instead of bash."
+        self.results[sc.WANTED] = {"wanted": [{"id": 2, "tools": ["read"]}]}
+        self.decide.side_effect = [None, {"v0": {"noul": 0.01}}]
+        for s1, expected in [(False, 1), (True, 1), (True, 0), (True, 0), (False, 1)]:
+            checker = self.checker(line, s1=s1)
+            checker.context()
+            await checker.read(sc.WANTED)
+            self.assertEqual(len(checker.known(sc.WANTED)), expected)
+        self.assertEqual(self.calls[sc.WANTED], 3)
+        self.assertEqual(self.decide.await_count, 2)
+
+    async def test_merged_history_preserves_prerequisites_failures_and_recent_calls(self):
+        self.results[sc.ORDERS] = {"1": {"do": "bash", "calls": ["edit"], "when": "before"}}
+        checker = self.checker("Run tests before editing.", ("edit", "read", "bash"), s1=True)
+        for i in range(30):
+            call = proposal("bash", command="pytest") if i == 0 else proposal("read", path=f"file-{i}")
+            checker.data["messages"].extend([
+                {"role": "assistant", "tool_calls": call.tool_calls},
+                {"role": "tool", "tool_call_id": "c1", "content": "Error: permission denied" if i == 1 else "OK",
+                 "is_error": i == 1},
+            ])
+        self.decide.return_value = {"violation": {"noul": 0.01}, "o0": {"noul": 0.01}}
+        await checker.broken(proposal("edit", path="app.py"))
+        state = self.decide.await_args.args[0]
+        self.assertIn("1. bash(", state)
+        self.assertIn("2. read(", state)
+        self.assertIn("30. read(", state)
+        self.assertNotIn("file-3", state)
+        self.assertIn("earlier ok actions omitted", state)

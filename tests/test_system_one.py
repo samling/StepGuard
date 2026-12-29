@@ -147,10 +147,11 @@ class SystemOneTests(unittest.IsolatedAsyncioTestCase):
         }
         try:
             # Pre-warm static rule cache so only AUDIT + unloaded run.
-            warm = step_check.StepCheck(data, False, policy, classify, use_system_one=False)
-            warm.context()
-            for p in step_check.SINGLE:
-                await warm.read(p)
+            with patch.object(system_one, "SYSTEM_ONE_URL", "http://127.0.0.1:8005"):
+                warm = step_check.StepCheck(data, False, policy, classify, use_system_one=True)
+                warm.context()
+                for p in step_check.SINGLE:
+                    await warm.read(p)
             gen_prompts.clear()
 
             with (
