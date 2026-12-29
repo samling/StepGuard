@@ -145,8 +145,12 @@ name: sample
         self.assertEqual(step_check._result_summary("read_enclosing", "a\nb\nc\nd\n"), "ok (4 lines)")
         self.assertEqual(step_check._result_summary("read", "showing lines 1-50 of 200"), "ok (lines 1-50 of 200)")
         self.assertEqual(
+            step_check._shell_heads("cd /tmp && cat a.py | grep foo"),
+            ("cat", "grep"),
+        )
+        self.assertNotEqual(
             step_check._override_keys([{"function": {"name": "bash", "arguments": '{"command":"cd /tmp && cat a.py | grep foo"}'}}]),
-            {("bash", "cat", "grep")},
+            step_check._override_keys([{"function": {"name": "bash", "arguments": '{"command":"cd /tmp && cat b.py | grep foo"}'}}]),
         )
         self.assertEqual(
             step_check.bullets(["Use read."], {"Use read.": "avoid bash cat"}),

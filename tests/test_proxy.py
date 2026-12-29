@@ -210,7 +210,7 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
             # Request 3, attempt 1 -> bash(cat) again in same task -> now allowed without retry!
             _chat_completion(
                 "chat-3",
-                calls=[("bash", {"command": "cat other.py"})],
+                calls=[("bash", {"command": "cat app.py"})],
                 usage={"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140},
             ),
         ]

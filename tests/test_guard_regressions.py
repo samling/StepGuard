@@ -1,0 +1,102 @@
+"""Regression cases from Umbriel and the Spark latency review. No network required."""
+
+import asyncio
+import json
+import logging
+import unittest
+from collections import Counter, OrderedDict
+from unittest.mock import AsyncMock, patch
+
+from stepguard import helpers
+from stepguard import step_check as sc
+from stepguard.storage import Storage
+from stepguard.upstream import to_box
+from stepguard.workflow_policy import WorkflowPolicy
+
+
+def proposal(name, **args):
+    return sc.Step(calls={0: {"name": name, "arguments": json.dumps(args), "id": "c1"}})
+
+
+class GuardRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = Storage(":memory:")
+        self.addCleanup(self.store.close)
+        self.enterContext(patch.object(sc, "KNOWN", self.store.known))
+        for name in ("OVERRULED", "CLEARED", "PAUSED"):
+            self.enterContext(patch.object(sc, name, OrderedDict()))
+        self.enterContext(patch.object(sc.reranker, "enabled", return_value=False))
+        self.enterContext(patch.object(sc.system_one, "SYSTEM_ONE_URL", "http://unused.invalid"))
+        self.decide = self.enterContext(patch.object(sc.system_one, "decide", new=AsyncMock(return_value=None)))
+        self.policy = WorkflowPolicy(None, helpers.extract_catalog_skills, helpers.extract_specialized_tools,
+                                     helpers.extract_text, helpers.is_tool_error, logging.getLogger("test"))
+        self.calls = Counter()
+        self.audit = []
+        self.results = {sc.WANTED: {"wanted": []}, sc.INTERVALS: {"counted": []}}
+
+    async def classify(self, prompt, body):
+        self.calls[prompt] += 1
+        if prompt == sc.AUDIT:
+            self.audit.append(body)
+        await asyncio.sleep(0)
+        return json.dumps(self.results.get(prompt, {}))
+
+    def checker(self, rules, tools=("read", "bash"), *, s1=False, **kwargs):
+        data = {
+            "messages": [{"role": "system", "content": rules}, {"role": "user", "content": "Inspect the project."}],
+            "tools": [{"type": "function", "function": {"name": t}} for t in tools],
+        }
+        return sc.StepCheck(data, False, self.policy, self.classify, eager_read_ahead=False,
+                            use_system_one=s1, **kwargs)
+
+    async def test_broad_constraints_survive_warm_filter(self):
+        for line, name in (
+            ("Do not change anything.", "write"), ("Never modify anything.", "edit"),
+            ("Never send email.", "send_email"), ("Never delete data.", "delete"),
+            ("Only inspect files inside this checkout.", "ls"),
+        ):
+            with self.subTest(line=line):
+                checker = self.checker(line, tools=(name, "bash"))
+                await checker.broken(proposal(name))
+                self.assertIn(line, self.audit[-1])
+
+    async def test_umbriel_symbol_description_and_read_evidence(self):
+        desc = "- read_symbol: Read one symbol's body instead of the whole file"
+        rule = "Give each file you read its own tool call, never several files in one command."
+        checker = self.checker(desc + "\n" + rule, ("read_symbol", "read_enclosing", "bash"))
+        step = proposal("read_symbol", path="a.py")
+        step.calls[1] = {"id": "c2", "name": "read_enclosing", "arguments": '{"path":"b.py","limit":80}'}
+        await checker.broken(step)
+        body = self.audit[-1]
+        self.assertNotIn(desc, body)
+        self.assertIn(rule, body)
+        self.assertIn("Call 1: read_symbol", body)
+        self.assertIn("Call 2: read_enclosing", body)
+        self.assertNotIn("truncated", body)
+        self.assertNotIn("CWD\n", body)
+
+    async def test_corrected_path_does_not_suppress_later_violation(self):
+        line = "Never read files in the archive directory."
+        self.results[sc.AUDIT] = {"verdicts": [{"id": 1, "calls": [1], "ok": False}]}
+        checker = self.checker(line)
+        replacement = proposal("read", path="docs/current.md")
+        again = AsyncMock(return_value=to_box({"choices": [{"message": {"tool_calls": replacement.tool_calls}}]}))
+        async for _ in checker.second(proposal("read", path="archive/a.md"), again):
+            pass
+        again.assert_awaited_once()
+        self.assertFalse(checker.overruled)
+        self.assertEqual(await self.checker(line).broken(proposal("read", path="archive/b.md")), [line])
+        self.assertEqual(sc._override_keys(proposal("read", path="a", limit=5).tool_calls),
+                         sc._override_keys(proposal("read", limit=5, path="a").tool_calls))
+
+    async def test_failed_merged_gate_escalates_once(self):
+        self.results[sc.ORDERS] = {"1": {"do": "bash", "calls": ["bash"], "when": "before"}}
+        self.results[sc.TIME] = {"when": "before"}
+        self.results[sc.BEFORE] = {"call": 1, "ok": False}
+        line = "Run tests before each commit."
+        checker = self.checker(line, s1=True)
+        self.assertEqual(await checker.broken(proposal("bash", command="git commit")), [line])
+        self.decide.assert_awaited_once()
+        self.assertEqual(set(self.decide.await_args.args[1]), {"violation", "shell_replaceable", "o0"})
+        for prompt in (sc.AUDIT, sc.BEFORE, sc.TIME):
+            self.assertEqual(self.calls[prompt], 1)
