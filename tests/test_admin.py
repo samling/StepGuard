@@ -5,6 +5,7 @@ import json
 import unittest
 import httpx
 
+from stepguard import __version__
 from stepguard.admin import create_admin_app
 from stepguard.config import AppConfig, RouteConfig
 from stepguard.storage import Storage, stable_digest
@@ -47,6 +48,33 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
                 "check_ms": 420,
                 "total_ms": 1500,
                 "hidden_retry_tokens": 85,
+                "check_tier": "s1_to_s2",
+                "tier_details": {
+                    "s1": [{"hook": "audit_gate", "outcome": "escalate", "p_viol": 0.44, "cap": 0.15, "ms": 310, "prompt_tokens": 5200}],
+                    "s2": ["audit"],
+                },
+            }
+        )
+        tid_s1 = self.storage.record_trace(
+            {
+                "session_id": "s1",
+                "session_label": "Refactor cache #1111",
+                "route": "spark",
+                "model": "ds-ultra",
+                "api": "chat",
+                "stream": True,
+                "client": "pi",
+                "step_num": 2,
+                "kind": "step",
+                "calls": [["read", '{"path":"a.py"}']],
+                "broken_lines": [],
+                "check_ms": 180,
+                "total_ms": 900,
+                "check_tier": "s1",
+                "tier_details": {
+                    "s1": [{"hook": "audit_gate", "outcome": "pass", "p_viol": 0.003, "cap": 0.15, "ms": 175, "prompt_tokens": 5200}],
+                    "s2": [],
+                },
             }
         )
         k1 = stable_digest("v1", "wanted", "Use read instead of cat.")
@@ -57,6 +85,9 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             ui = await client.get("/")
             self.assertEqual(ui.status_code, 200)
             self.assertIn("StepGuard", ui.text)
+            self.assertRegex(__version__, r"^\d+\.\d+\.\d+")
+            self.assertIn(f'id="app-version" title="StepGuard version">v{__version__}</span>', ui.text)
+            self.assertNotIn("__STEPGUARD_VERSION__", ui.text)
             self.assertIn('api("/api/stream")', ui.text)
             self.assertIn('rel="icon"', ui.text)
             self.assertIn("favicon.svg", ui.text)
@@ -66,6 +97,10 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('callSection("Proposed Calls", t.calls)', ui.text)
             self.assertIn('callSection("Replacement Calls", t.second_calls)', ui.text)
             self.assertIn("Raw JSON", ui.text)
+            self.assertIn("System-1 Fast-Pass", ui.text)
+            self.assertIn("Check Tier Breakdown", ui.text)
+            self.assertIn('id="live-tier"', ui.text)
+            self.assertIn('id="trace-tier"', ui.text)
             self.assertIn('id="refresh-interval"', ui.text)
             self.assertIn('<option value="live">Live</option>', ui.text)
             self.assertIn('<option value="30">Every 30s</option>', ui.text)
@@ -86,17 +121,28 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             h = await client.get("/health")
             self.assertEqual(h.status_code, 200)
             self.assertEqual(h.json()["status"], "ok")
+            self.assertEqual(h.json()["version"], __version__)
 
             # Redacted config
             cfg = await client.get("/api/config")
             self.assertEqual(cfg.status_code, 200)
+            self.assertEqual(cfg.json()["version"], __version__)
             self.assertNotIn("top-secret-key", cfg.text)
             self.assertIn("spark", cfg.json()["routes"])
 
             # Summary / rules / sessions / traces / detail
             summary = (await client.get("/api/summary?window=3600")).json()
-            self.assertEqual(summary["total_requests"], 1)
+            self.assertEqual(summary["total_requests"], 2)
             self.assertEqual(summary["refused"], 1)
+            self.assertEqual(summary["tiers"]["s1"], 1)
+            self.assertEqual(summary["tiers"]["s1_to_s2"], 1)
+            self.assertEqual(summary["tiers"]["s2"], 0)
+            self.assertEqual(summary["tiers"]["s1_fast_pass_rate"], 0.5)
+
+            s1_only_traces = (await client.get("/api/traces?tier=s1")).json()["traces"]
+            self.assertEqual([t["id"] for t in s1_only_traces], [tid_s1])
+            self.assertEqual(s1_only_traces[0]["check_tier"], "s1")
+            self.assertEqual(s1_only_traces[0]["tier_details"]["s1"][0]["p_viol"], 0.003)
 
             rules = (await client.get("/api/rules?window=3600")).json()["rules"]
             self.assertEqual(rules[0]["rule"], "Use read instead of cat.")
@@ -138,6 +184,8 @@ class AdminAppTests(unittest.IsolatedAsyncioTestCase):
             prom = await client.get("/metrics")
             self.assertEqual(prom.status_code, 200)
             self.assertIn("stepguard_refusals_total 1", prom.text)
+            self.assertIn('stepguard_checks_by_tier_total{tier="s1"} 1', prom.text)
+            self.assertIn('stepguard_checks_by_tier_total{tier="s1_to_s2"} 1', prom.text)
 
     async def test_pagination_metadata_and_data_exports(self):
         for i in range(3):

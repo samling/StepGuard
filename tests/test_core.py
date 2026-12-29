@@ -142,6 +142,7 @@ name: sample
             ["Use read instead of bash."],
         )
         self.assertEqual(step_check._result_summary("read", "a\nb\nc\n"), "ok (3 lines)")
+        self.assertEqual(step_check._result_summary("read_enclosing", "a\nb\nc\nd\n"), "ok (4 lines)")
         self.assertEqual(step_check._result_summary("read", "showing lines 1-50 of 200"), "ok (lines 1-50 of 200)")
         self.assertEqual(
             step_check._override_keys([{"function": {"name": "bash", "arguments": '{"command":"cd /tmp && cat a.py | grep foo"}'}}]),
@@ -242,6 +243,147 @@ name: sample
             self.assertEqual(broken, ["Use grep instead of shell to search files."])
         finally:
             step_check.KNOWN = old_known
+            st.close()
+
+    async def test_audit_receives_explicit_cwd_even_with_warm_candidate_filter(self):
+        st = Storage(":memory:")
+        old_known = step_check.KNOWN
+        step_check.bind_storage(st)
+        policy = SimpleNamespace(
+            text=helpers.extract_text,
+            catalog=helpers.extract_catalog_skills,
+            failed=lambda _m: False,
+            strip_catalogs=lambda t: t,
+            log=logging.getLogger("test"),
+        )
+        audit_bodies = []
+
+        async def classify(prompt, body):
+            if prompt == step_check.AUDIT:
+                audit_bodies.append(body)
+                return json.dumps({"how": [], "shell": [], "allowed": [], "verdicts": []})
+            if prompt == step_check.WANTED:
+                return json.dumps({"about": [], "wanted": []})
+            if prompt == step_check.INTERVALS:
+                return json.dumps({"numbers": [], "counted": []})
+            return "{}"
+
+        data = {
+            "model": "m",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Current working directory: /home/sboynton/checkout\n"
+                        "Only inspect files inside this checkout."
+                    ),
+                },
+                {"role": "user", "content": "List the project root."},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "ls"}},
+                {"type": "function", "function": {"name": "bash"}},
+            ],
+        }
+        try:
+            warm = step_check.StepCheck(data, False, policy, classify)
+            warm.context()
+            self.assertEqual(warm.cwd, "/home/sboynton/checkout")
+            for prompt in step_check.SINGLE:
+                await warm.read(prompt)
+
+            checker = step_check.StepCheck(data, False, policy, classify)
+            step = step_check.Step(calls={0: {"id": "c1", "name": "ls", "arguments": '{"path":"/home/sboynton/checkout"}'}})
+            await checker.broken(step)
+            self.assertEqual(len(audit_bodies), 1)
+            self.assertIn("CWD\n/home/sboynton/checkout", audit_bodies[0])
+        finally:
+            step_check.KNOWN = old_known
+            st.close()
+
+    async def test_batch_override_attribution_does_not_blamed_innocent_sibling_call(self):
+        st = Storage(":memory:")
+        old_known = step_check.KNOWN
+        step_check.bind_storage(st)
+        step_check.OVERRULED.clear()
+        policy = SimpleNamespace(
+            text=helpers.extract_text,
+            catalog=helpers.extract_catalog_skills,
+            failed=lambda _m: False,
+            strip_catalogs=lambda t: t,
+            log=logging.getLogger("test"),
+        )
+        rule = "Use read instead of bash to inspect files."
+
+        async def classify(prompt, _body):
+            if prompt == step_check.WANTED:
+                return json.dumps({"about": [2], "wanted": [{"id": 2, "quote": "Use read instead of bash", "tools": ["read"]}]})
+            if prompt == step_check.AUDIT:
+                return json.dumps(
+                    {
+                        "how": [1],
+                        "shell": [{"call": 2, "instead": ["read"]}],
+                        "allowed": [],
+                        "verdicts": [
+                            {"id": 1, "calls": [2], "why": "used bash cat", "unless": "", "ok": False}
+                        ],
+                    }
+                )
+            if prompt == step_check.INTERVALS:
+                return json.dumps({"numbers": [], "counted": []})
+            return "{}"
+
+        data = {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": rule},
+                {"role": "user", "content": "Inspect files."},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+            ],
+        }
+        try:
+            checker = step_check.StepCheck(data, False, policy, classify)
+            # First step has innocent Call 1 (read) + offending Call 2 (bash cat).
+            first_step = step_check.Step(
+                calls={
+                    0: {"id": "c1", "name": "read", "arguments": '{"path":"a.py"}'},
+                    1: {"id": "c2", "name": "bash", "arguments": '{"command":"cat b.py"}'},
+                }
+            )
+
+            # Retry obeys by dropping bash and keeping innocent read.
+            async def retry_obey(_req):
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=None,
+                            finish_reason="tool_calls",
+                            message=SimpleNamespace(
+                                content=None,
+                                reasoning_content=None,
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        index=0,
+                                        id="c3",
+                                        function=SimpleNamespace(name="read", arguments='{"path":"a.py"}'),
+                                    )
+                                ],
+                            ),
+                        )
+                    ]
+                )
+
+            async for _ in checker.second(first_step, retry_obey):
+                pass
+            # Innocent `read` surviving must NOT mark the rule overruled!
+            self.assertFalse(checker.overruled)
+            self.assertEqual(len(step_check.OVERRULED), 0)
+        finally:
+            step_check.KNOWN = old_known
+            step_check.OVERRULED.clear()
             st.close()
 
 

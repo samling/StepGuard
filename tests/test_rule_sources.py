@@ -20,9 +20,11 @@ from stepguard.workflow_policy import WorkflowPolicy
 
 LINE = "Use read instead of bash."
 GUIDE = "Read references/guide.md before finishing."
+BETA_ONLY = "Verify beta checks before committing."
+INTERVAL_LINE = "After every 10 tool calls, call status."
 
 
-def transcript(version="A", session="one"):
+def transcript(version="A", session="one", *, extra_tools=()):
     catalog = "".join(
         f"<skill><name>{name}</name><description>Demo</description>"
         f"<location>/skills/{name}/SKILL.md</location></skill>"
@@ -36,7 +38,7 @@ def transcript(version="A", session="one"):
     ]
     for index, (path, content) in enumerate([
         ("alpha/SKILL.md", f"{GUIDE}\n{LINE}\n# {version}"),
-        ("beta/SKILL.md", f"{GUIDE}\n{LINE}\n# A"),
+        ("beta/SKILL.md", f"{GUIDE}\n{LINE}\n{BETA_ONLY}\n# A"),
         ("alpha/references/guide.md", LINE),
         ("alpha/references/other.md", LINE),
         ("alpha/../outside.md", "Untrusted instruction"),
@@ -53,6 +55,7 @@ def transcript(version="A", session="one"):
             {"type": "function", "function": {"name": "read", "parameters": {
                 "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
             {"type": "function", "function": {"name": "bash"}},
+            *({"type": "function", "function": {"name": name}} for name in extra_tools),
         ],
     }
 
@@ -103,37 +106,138 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.rules.count(LINE), 7)
         for prompt in sc.SINGLE:
             await first.read(prompt)
-            entries = self.proxy.known.search(kind=sc.SINGLE_KINDS[prompt], query=LINE)
-            self.assertEqual(len({e["key"] for e in entries}), 7)
-            self.assertEqual({e["source_type"] for e in entries}, {"system", "developer", "user", "skill", "reference"})
+        # Shared trust scope deduplicates LINE across system/developer/skills/references into 1 entry,
+        # while keeping user isolated in its own entry (2 total for WANTED; 0 for INTERVALS/ORDERS since LINE has no count/order cues).
+        wanted_entries = self.proxy.known.search(kind="wanted", query=LINE)
+        self.assertEqual(len({e["key"] for e in wanted_entries}), 2)
+        self.assertEqual(len(self.proxy.known.search(kind="intervals", query=LINE)), 0)
+        self.assertEqual(len(self.proxy.known.search(kind="orders", query=LINE)), 0)
+        self.assertEqual(len(self.proxy.known.search(kind="orders", query=GUIDE)), 1)
+        self.assertEqual(len(self.proxy.known.search(kind="orders", query=BETA_ONLY)), 1)
         self.assertTrue(all(body.count(LINE) <= 1 for _, body in self.batches))
         for guide in first.guides:
             await first.files(guide)
             await first.meant("same claim", True, guide[0])
-        self.assertEqual(len(self.proxy.known.search(kind="time")), 2)
+        # Same claim across alpha and beta shares 1 canonical TIME entry; alpha and beta guides differ (BETA_ONLY) -> 2 FIRST entries.
+        self.assertEqual(len(self.proxy.known.search(kind="time")), 1)
         self.assertEqual(len(self.proxy.known.search(kind="first")), 2)
         self.batches.clear()
         again = self.checker()
         await again.read(sc.WANTED)
         self.assertFalse(self.batches)
-        self.assertEqual(again.known_hits, 9)
+        self.assertEqual(again.known_hits, 3)
         edited = self.checker(version="B", session="two")
         await edited.read(sc.WANTED)
-        # Unchanged line text keeps its line-level key across session and guide-version changes.
+        # Unchanged line text keeps its canonical key across session and guide-version changes.
         self.assertEqual(edited.known_misses, 0)
-        self.assertEqual(edited.known_hits, 9)
+        self.assertEqual(edited.known_hits, 3)
+        # Provenance links still expose alpha, beta, and user entries in Cache Inspector queries.
         self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="beta")), 2)
-        self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 4)
+        self.assertEqual(len(self.proxy.known.search(kind="wanted", skill="alpha")), 2)
         self.assertEqual(len(self.proxy.known.search(kind="wanted", source_type="user")), 1)
+
+    async def test_canonical_keys_share_across_paths_inline_and_unrelated_tools(self):
+        # Warm cache with Pi-style catalog skill + core tools.
+        pi_checker = self.checker()
+        for prompt in sc.SINGLE:
+            await pi_checker.read(prompt)
+        for guide in pi_checker.guides:
+            await pi_checker.files(guide)
+        self.batches.clear()
+
+        # Adding unrelated MCP / non-core tools produces 0 cache misses on existing rules.
+        mcp_checker = self.checker(extra_tools=("mcp__github__list_prs", "mcp__linear__create_issue", "todo_write"))
+        for prompt in sc.SINGLE:
+            await mcp_checker.read(prompt)
+        self.assertEqual(mcp_checker.known_misses, 0)
+        self.assertFalse(self.batches)
+
+        # Same skill loaded inline (role="user", different path, with frontmatter) hits the exact same cache entries!
+        hermes_body = (
+            '[IMPORTANT: The user has invoked the "alpha" skill, indicating they want you to follow its instructions.]\n\n'
+            f"---\nname: alpha\n---\n{GUIDE}\n{LINE}\n# Different heading"
+        )
+        hermes_checker = sc.StepCheck(
+            {
+                "messages": [{"role": "user", "content": hermes_body}],
+                "tools": [
+                    {"type": "function", "function": {"name": "read"}},
+                    {"type": "function", "function": {"name": "bash"}},
+                    {"type": "function", "function": {"name": "mcp__slack__post"}},
+                ],
+            },
+            False,
+            self.policy,
+            self.classify,
+        )
+        hermes_checker.context()
+        for prompt in sc.SINGLE:
+            await hermes_checker.read(prompt)
+        for guide in hermes_checker.guides:
+            await hermes_checker.files(guide)
+        self.assertEqual(hermes_checker.known_misses, 0)
+        self.assertFalse(self.batches)
+
+        # A line that explicitly mentions an extra tool includes it in its tool projection, without busting other lines.
+        mention_data = {
+            "messages": [
+                {"role": "system", "content": f"{LINE}\nAlways use investigation before editing."},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+                {"type": "function", "function": {"name": "investigation"}},
+            ],
+        }
+        mention_checker = sc.StepCheck(mention_data, False, self.policy, self.classify)
+        mention_checker.context()
+        self.assertEqual(mention_checker._line_tools(LINE), ("bash", "read"))
+        self.assertEqual(mention_checker._line_tools("Always use investigation before editing."), ("bash", "investigation", "read"))
+        await mention_checker.read(sc.WANTED)
+        # LINE was a cache hit; only the new line referencing `investigation` missed.
+        self.assertEqual(mention_checker.known_hits, 1)
+        self.assertEqual(mention_checker.known_misses, 1)
+
+    async def test_prefilters_skip_non_matching_lines_and_keep_real_rules(self):
+        data = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "\n".join([
+                        "Alpha is a helpful design companion.",
+                        LINE,
+                        GUIDE,
+                        "2. Verify that the test fails after step 3 for each guard.",
+                        "**On a failed fix:** 3 failed attempts = smart escalation.",
+                        INTERVAL_LINE,
+                    ]),
+                },
+                {"role": "user", "content": "Inspect README.md"},
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "read"}},
+                {"type": "function", "function": {"name": "bash"}},
+                {"type": "function", "function": {"name": "status"}},
+            ],
+        }
+        checker = sc.StepCheck(data, False, self.policy, self.classify)
+        checker.context()
+        for prompt in sc.SINGLE:
+            await checker.read(prompt)
+        # Only INTERVAL_LINE matches INTERVALS; numbered steps, failure caps, and plain prose trigger 0 calls.
+        self.assertEqual(len(self.proxy.known.search(kind="intervals")), 1)
+        self.assertIn(INTERVAL_LINE, self.proxy.known.search(kind="intervals")[0]["preview"])
+        self.assertFalse(self.proxy.known.search(source_type="user"))
+        self.assertFalse(self.proxy.known.search(query="Alpha is a helpful"))
 
     async def test_check_reads_all_prompts_and_guides_in_one_cache_lookup(self):
         checker = self.checker()
         calls = []
         lookup = self.proxy.known.lookup_keys
 
-        def measured(keys):
+        def measured(keys, sources_by_key=None):
             calls.append(set(keys))
-            return lookup(keys)
+            return lookup(keys, sources_by_key=sources_by_key)
 
         with patch.object(self.proxy.known, "lookup_keys", side_effect=measured):
             checker.read_ahead()
@@ -143,8 +247,10 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         line_keys = {checker._line_key(prompt, source, line)
                      for prompt in sc.SINGLE
-                     for source, line in zip(checker.sources, checker.rules, strict=True)}
-        guide_keys = {checker._files_key(source) for source, _ in checker.arrived}
+                     for source, line in zip(checker.sources, checker.rules, strict=True)
+                     if checker._line_eligible(prompt, line)}
+        guide_keys = {checker._files_key(source, sc.split_lines([("system", text)]))
+                      for source, text in checker.arrived}
         self.assertEqual(calls[0], line_keys | guide_keys)
 
     async def test_audit_prompt_uses_warm_cached_candidates_and_maps_ids(self):
@@ -212,13 +318,14 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.proxy.known.search(kind="wanted", source_type="user"))
         self.assertTrue(self.proxy.known.search(kind="wanted", source_type="system"))
         self.assertEqual(len(first.known(sc.WANTED)), 1)
-        self.assertEqual(first.known_misses, 9)
+        # 2 unique shared eligible lines (LINE, GUIDE) + 1 uncached user line (LINE) = 3 misses.
+        self.assertEqual(first.known_misses, 3)
 
         calls.clear()
         second = self.checker(cache_line_sources=enabled)
         second.classify_source = classify_source
         await second.read(sc.WANTED)
-        self.assertEqual(second.known_hits, 8)
+        self.assertEqual(second.known_hits, 2)
         self.assertEqual(second.known_misses, 1)
         self.assertEqual([source_type for _, source_type in calls], ["user"])
         self.assertFalse(self.proxy.known.search(kind="wanted", source_type="user"))
@@ -240,38 +347,40 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_line_classifications_reuse_unchanged_text_and_follow_changes(self):
         first = self.checker()
 
-        async def classify_source(prompt, body, source):
-            if source.skill == "beta":
-                return '{"wanted":[{"id":3,"tools":["read"]}]}'
+        async def classify_source(prompt, body, _source):
+            for row in body.splitlines():
+                number, _, text = row.partition(". ")
+                if number.isdigit() and text == LINE:
+                    return json.dumps({"wanted": [{"id": int(number), "tools": ["read"]}]})
             return '{"wanted":[]}'
 
         first.classify_source = classify_source
         await first.read(sc.WANTED)
         edited = self.checker()
-        # Changing only ignored headings keeps the same line-level cache entries.
+        # Changing only ignored headings keeps the same canonical cache entries.
         edited.data["messages"][1]["content"] += "\n# Different context"
         edited.data["messages"][9]["content"] += "\n# Revised guide"
         edited.context()
         await edited.read(sc.WANTED)
         self.assertEqual(edited.known_misses, 0)
-        self.assertEqual(edited.known_hits, 9)
+        self.assertEqual(edited.known_hits, 3)
         wanted = edited.known(sc.WANTED)
-        self.assertEqual(len(wanted), 1)
-        i = wanted[0]["id"] - 1
-        self.assertEqual((edited.rules[i], edited.sources[i].skill), (LINE, "beta"))
+        self.assertEqual(len(wanted), 7)
+        self.assertTrue(all(edited.rules[item["id"] - 1] == LINE for item in wanted))
 
         changed = self.checker()
         changed.data["messages"][1]["content"] = "Use read_file instead of bash."
         changed.context()
         await changed.read(sc.WANTED)
         self.assertEqual(changed.known_misses, 1)
-        self.assertEqual(changed.known_hits, 8)
+        self.assertEqual(changed.known_hits, 3)
 
+        # Adding a core tool (grep) invalidates canonical WANTED keys for the updated core toolset.
         tools = self.checker()
         tools.data["tools"].append({"type": "function", "function": {"name": "grep"}})
         tools.context()
         await tools.read(sc.WANTED)
-        self.assertEqual(tools.known_misses, 9)
+        self.assertEqual(tools.known_misses, 3)
         self.assertEqual(tools.known_hits, 0)
 
     async def test_inline_skill_retains_user_authority(self):
@@ -287,7 +396,18 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         body = (f'<skill_content name="alpha">\n{LINE}\n'
                 'Base directory for this skill: file:///skills/alpha\n</skill_content>\n'
                 f'<skill_content name="beta">{LINE}</skill_content>\nInspect the file.')
-        checker = sc.StepCheck({"input": body, "tools": []}, True, self.policy, self.classify)
+        checker = sc.StepCheck(
+            {
+                "input": body,
+                "tools": [
+                    {"type": "function", "name": "read"},
+                    {"type": "function", "name": "bash"},
+                ],
+            },
+            True,
+            self.policy,
+            self.classify,
+        )
         checker.context()
         self.assertEqual([s.skill for s, line in zip(checker.sources, checker.rules, strict=True) if line == LINE],
                          ["alpha", "beta"])
@@ -414,6 +534,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         admin = Storage(self.path)
         self.addCleanup(admin.close)
         await self.checker().read(sc.WANTED)
+        await self.checker().read(sc.ORDERS)
         await self.checker().read(sc.WANTED)
         await self.checker(version="B").read(sc.WANTED)
         app = create_admin_app(AppConfig(), admin)
@@ -421,15 +542,17 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             query = "?skill=alpha&source_type=reference"
             data = (await client.get("/api/cache" + query)).json()
             self.assertEqual(data["skills"], ["alpha", "beta"])
-            self.assertEqual(len(data["entries"]), 2)
+            # Both alpha reference files share the single canonical entry for LINE.
+            self.assertEqual(len(data["entries"]), 1)
             used = [e for e in data["entries"] if e["last_used"]]
-            self.assertEqual([e["hits"] for e in used], [2, 2])
+            self.assertEqual([e["hits"] for e in used], [2])
             self.assertTrue(all(e["source_path"].startswith("/skills/alpha/") for e in used))
             exported = (await client.get("/api/export/cache.json" + query)).json()
             self.assertEqual(exported["cache"], data["entries"])
             self.assertEqual((await client.delete("/api/cache/skill?skill=")).status_code, 400)
             result = (await client.delete("/api/cache/skill?skill=alpha")).json()
-            self.assertEqual(result["cleared"], 4)
+            # Clears alpha's 2 WANTED entries + 1 ORDERS entry (GUIDE), keeping beta's unique BETA_ONLY entry.
+            self.assertEqual(result["cleared"], 3)
         self.assertTrue(self.proxy.sync_known())
         self.assertTrue(all(e["key"] not in self.proxy.known for e in data["entries"]))
         self.assertEqual(self.proxy.known.skills(), ["beta"])
@@ -437,7 +560,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event["action"], event["skill"]), ("invalidate_skill", "alpha"))
         reopened = Storage(self.path)
         self.addCleanup(reopened.close)
-        self.assertEqual(reopened.known.search(skill="beta")[0]["hits"], 2)
+        self.assertEqual(reopened.known.skills(), ["beta"])
 
     async def test_cache_dropdown_includes_trace_only_skills_across_services(self):
         admin = Storage(self.path)
@@ -457,6 +580,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get(f"/api/traces/{tid}")).json()["broken_lines"], [LINE])
 
             await self.checker().read(sc.WANTED)
+            await self.checker().read(sc.ORDERS)
             sid = self.proxy.record_trace({"classifier_sources": [
                 {"source_type": "reference", "skill": "alpha", "calls": 1, "prompt_tokens": 2,
                  "completion_tokens": 1, "cached_tokens": 0}]})
@@ -478,6 +602,7 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         app = create_admin_app(AppConfig(), admin)
         st = self.proxy
         await self.checker().read(sc.WANTED)
+        await self.checker().read(sc.ORDERS)
         st.known.set_with_meta("old", [{"tools": ["bash"]}], "wanted", LINE)
         st.known.set_with_meta("empty", [], "orders", LINE)
         st.known.label_legacy("old", "alpha")
@@ -486,21 +611,23 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
         st.label_legacy_rule(tid, LINE, "alpha")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://admin") as client:
             data = (await client.get("/api/cache?source_type=current")).json()
-            self.assertEqual(len(data["entries"]), 9)
+            # 3 WANTED (shared LINE, shared GUIDE, user LINE) + 2 ORDERS (GUIDE, BETA_ONLY) = 5 canonical rows.
+            self.assertEqual(len(data["entries"]), 5)
             self.assertEqual(data["stats"]["legacy"], 2)
             self.assertEqual(data["stats"]["current_non_empty"], 0)
             self.assertEqual(data["stats"]["non_empty"], 1)
-            self.assertEqual(data["skill_counts"], {"alpha": 4, "beta": 2, "docs": 0})
+            self.assertEqual(data["skill_counts"], {"alpha": 3, "beta": 4, "docs": 0})
             exported = (await client.get("/api/export/cache.json?source_type=current")).json()["cache"]
             self.assertEqual(exported, data["entries"])
             result = (await client.delete("/api/cache/skill?skill=alpha")).json()
-            self.assertEqual(result["cleared"], 4)
+            self.assertEqual(result["cleared"], 3)
             self.assertTrue(st.sync_known())
             self.assertEqual(st.known.search(skill="alpha")[0]["key"], "old")
             again = self.checker()
             await again.read(sc.WANTED)
-            self.assertEqual(again.known_misses, 4)
-            self.assertEqual(again.known_hits, 5)
+            # Shared LINE and GUIDE were cleared with alpha; user LINE stayed cached.
+            self.assertEqual(again.known_misses, 2)
+            self.assertEqual(again.known_hits, 1)
             legacy = (await client.get("/api/cache?source_type=legacy&non_empty=1")).json()
             self.assertEqual([e["key"] for e in legacy["entries"]], ["old"])
             self.assertEqual(legacy["entries"][0]["hits"], 0)
@@ -575,4 +702,5 @@ class RuleSourceTests(unittest.IsolatedAsyncioTestCase):
             await self.checker().read(sc.WANTED)
         self.assertEqual(storage.known.search(source_type="legacy")[0]["key"], key)
         self.assertEqual(storage.known.search(source_type="system")[0]["hits"], 0)
-        self.assertEqual(len(storage.known.search(query=LINE)), 8)
+        # 1 legacy row + 1 canonical shared row + 1 user row = 3 rows total for LINE.
+        self.assertEqual(len(storage.known.search(query=LINE)), 3)

@@ -49,6 +49,41 @@ def _cache_line_sources(value, base: frozenset[str] = DEFAULT_CACHE_LINE_SOURCES
     return base
 
 
+def _read_ahead_mode(value, default: str = "auto") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "eager" if value else "deferred"
+    mode = str(value).strip().lower()
+    if mode in ("auto", "eager", "deferred"):
+        return mode
+    if mode in ("1", "true", "yes", "on"):
+        return "eager"
+    if mode in ("0", "false", "no", "off", "lazy"):
+        return "deferred"
+    return default
+
+
+def _orders_passes_val(value, default: str | int | None = None) -> str | int | None:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "":
+            return default
+        if text == "auto":
+            return "auto"
+        try:
+            value = int(text)
+        except ValueError:
+            return default
+    if isinstance(value, bool):
+        return 2 if value else 1
+    if isinstance(value, int):
+        return max(1, min(2, value))
+    return default
+
+
 def _resolve_env(val):
     if not isinstance(val, str):
         return val
@@ -88,6 +123,21 @@ class RerankerConfig:
 
 
 @dataclass
+class SystemOneConfig:
+    url: str = ""
+    model: str = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+    api_key: str = ""
+    timeout_s: float = 3.0
+    audit_pass_max_prob: float = 0.15
+    choice_min_prob: float = 0.75
+    gate_audit: bool = True
+    gate_orders: bool = True
+    gate_answers: bool = True
+    route_skills: bool = True
+    classify_time: bool = True
+
+
+@dataclass
 class EffectivePolicy:
     route_name: str
     upstream_base: str
@@ -108,6 +158,10 @@ class EffectivePolicy:
     router_timeout_s: float
     keepalive_s: float
     cache_line_sources: frozenset[str]
+    read_ahead: str = "auto"
+    eager_read_ahead: bool = True
+    orders_passes: int = 2
+    system_one: bool = True
 
 
 @dataclass
@@ -128,6 +182,9 @@ class RouteConfig:
     hold_max_chars: int | None = None
     concurrency: int | None = None
     timeout_s: float | None = None
+    read_ahead: str | None = None
+    orders_passes: str | int | None = None
+    system_one: bool | None = None
     cache_line_sources: frozenset[str] = field(default_factory=lambda: DEFAULT_CACHE_LINE_SOURCES)
     models: dict[str, dict] = field(default_factory=dict)
 
@@ -146,6 +203,9 @@ class DefaultsConfig:
     keepalive_s: float = 15.0
     record_answers: bool = True
     record_passthrough: bool = False
+    read_ahead: str = "auto"
+    orders_passes: str | int = "auto"
+    system_one: bool = True
     cache_line_sources: frozenset[str] = field(default_factory=lambda: DEFAULT_CACHE_LINE_SOURCES)
 
 
@@ -159,6 +219,7 @@ class AppConfig:
     default_route: str = ""
     storage: StorageConfig = field(default_factory=StorageConfig)
     reranker: RerankerConfig = field(default_factory=RerankerConfig)
+    system_one: SystemOneConfig = field(default_factory=SystemOneConfig)
     defaults: DefaultsConfig = field(default_factory=DefaultsConfig)
     routes: dict[str, RouteConfig] = field(default_factory=dict)
 
@@ -197,6 +258,19 @@ class AppConfig:
         cache_sources = route.cache_line_sources
         if "cache_line_sources" in ov and ov["cache_line_sources"] is not None:
             cache_sources = _cache_line_sources(ov["cache_line_sources"], cache_sources)
+        is_self = bool(model_name) and c_model == model_name and c_base == upstream
+        raw_ra = ov["read_ahead"] if "read_ahead" in ov and ov["read_ahead"] is not None else (
+            route.read_ahead if route.read_ahead is not None else d.read_ahead
+        )
+        ra_mode = _read_ahead_mode(raw_ra, "auto")
+        eager_ra = (not is_self) if ra_mode == "auto" else (ra_mode == "eager")
+        if "orders_passes" in ov and ov["orders_passes"] is not None:
+            raw_op = _orders_passes_val(ov["orders_passes"], "auto")
+        elif route.orders_passes is not None:
+            raw_op = route.orders_passes
+        else:
+            raw_op = d.orders_passes
+        eff_orders_passes = (1 if is_self else 2) if raw_op in (None, "auto") else int(raw_op)
         return EffectivePolicy(
             route_name=route.name,
             upstream_base=upstream,
@@ -217,6 +291,10 @@ class AppConfig:
             router_timeout_s=float(d.router_timeout_s),
             keepalive_s=float(d.keepalive_s),
             cache_line_sources=cache_sources,
+            read_ahead=ra_mode,
+            eager_read_ahead=eager_ra,
+            orders_passes=eff_orders_passes,
+            system_one=bool(pick("system_one", route.system_one, d.system_one)),
         )
 
     def sanitized_dict(self) -> dict:
@@ -242,11 +320,24 @@ class AppConfig:
                 "timeout_s": self.defaults.timeout_s,
                 "record_answers": self.defaults.record_answers,
                 "record_passthrough": self.defaults.record_passthrough,
+                "read_ahead": self.defaults.read_ahead,
+                "orders_passes": self.defaults.orders_passes if self.defaults.orders_passes is not None else "auto",
                 "cache_line_sources": sorted(self.defaults.cache_line_sources),
             },
             "reranker": {
                 "enabled": bool(self.reranker.url),
                 "model": self.reranker.model if self.reranker.url else "",
+            },
+            "system_one": {
+                "enabled": bool(self.system_one.url),
+                "model": self.system_one.model if self.system_one.url else "",
+                "audit_pass_max_prob": self.system_one.audit_pass_max_prob,
+                "choice_min_prob": self.system_one.choice_min_prob,
+                "gate_audit": self.system_one.gate_audit,
+                "gate_orders": self.system_one.gate_orders,
+                "gate_answers": self.system_one.gate_answers,
+                "route_skills": self.system_one.route_skills,
+                "classify_time": self.system_one.classify_time,
             },
             "routes": {
                 name: {
@@ -257,6 +348,11 @@ class AppConfig:
                     "workflow_checks": r.workflow_checks or self.defaults.workflow_checks,
                     "classifier_base": r.classifier_base or r.upstream_base,
                     "classifier_model": r.classifier_model,
+                    "read_ahead": r.read_ahead or self.defaults.read_ahead,
+                    "orders_passes": (
+                        r.orders_passes if r.orders_passes is not None
+                        else (self.defaults.orders_passes if self.defaults.orders_passes is not None else "auto")
+                    ),
                     "cache_line_sources": sorted(r.cache_line_sources),
                     "models": sorted(r.models.keys()),
                 }
@@ -278,6 +374,7 @@ def load_config(path: str | None = None) -> AppConfig:
     adm = raw.get("admin") or {}
     sto = raw.get("storage") or {}
     rr = raw.get("reranker") or {}
+    s1 = raw.get("system_one") or {}
     df = raw.get("defaults") or {}
 
     storage = StorageConfig(
@@ -298,6 +395,25 @@ def load_config(path: str | None = None) -> AppConfig:
         skill_min_score=float(rr.get("skill_min_score", os.environ.get("RERANKER_SKILL_MIN_SCORE", "0.0"))),
         rule_min_score=float(rr.get("rule_min_score", os.environ.get("RERANKER_RULE_MIN_SCORE", "0.0"))),
     )
+    system_one_cfg = SystemOneConfig(
+        url=str(s1.get("url", os.environ.get("SYSTEM_ONE_URL", "")) or "").strip(),
+        model=str(
+            s1.get("model", os.environ.get("SYSTEM_ONE_MODEL", "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4")) or ""
+        ).strip(),
+        api_key=str(s1.get("api_key", os.environ.get("SYSTEM_ONE_API_KEY", "")) or "").strip(),
+        timeout_s=float(s1.get("timeout_s", os.environ.get("SYSTEM_ONE_TIMEOUT_S", "3.0"))),
+        audit_pass_max_prob=float(
+            s1.get("audit_pass_max_prob", os.environ.get("SYSTEM_ONE_AUDIT_PASS_MAX_PROB", "0.15"))
+        ),
+        choice_min_prob=float(
+            s1.get("choice_min_prob", os.environ.get("SYSTEM_ONE_CHOICE_MIN_PROB", "0.75"))
+        ),
+        gate_audit=bool(s1.get("gate_audit", True)),
+        gate_orders=bool(s1.get("gate_orders", True)),
+        gate_answers=bool(s1.get("gate_answers", True)),
+        route_skills=bool(s1.get("route_skills", True)),
+        classify_time=bool(s1.get("classify_time", True)),
+    )
     defaults = DefaultsConfig(
         step_check=bool(df.get("step_check", True)),
         workflow_enabled=bool(df.get("workflow_enabled", False)),
@@ -311,6 +427,9 @@ def load_config(path: str | None = None) -> AppConfig:
         keepalive_s=float(df.get("keepalive_s", 15.0)),
         record_answers=bool(df.get("record_answers", True)),
         record_passthrough=bool(df.get("record_passthrough", False)),
+        read_ahead=_read_ahead_mode(df.get("read_ahead", os.environ.get("STEP_CHECK_READ_AHEAD")), "auto"),
+        orders_passes=_orders_passes_val(df.get("orders_passes", os.environ.get("STEP_CHECK_ORDERS_PASSES")), "auto") or "auto",
+        system_one=bool(df.get("system_one", True)),
         cache_line_sources=_cache_line_sources(df.get("cache_line_sources")),
     )
 
@@ -335,6 +454,9 @@ def load_config(path: str | None = None) -> AppConfig:
             hold_max_chars=item.get("hold_max_chars"),
             concurrency=item.get("concurrency"),
             timeout_s=item.get("timeout_s"),
+            read_ahead=_read_ahead_mode(item.get("read_ahead"), None) if "read_ahead" in item and item["read_ahead"] is not None else None,
+            orders_passes=_orders_passes_val(item.get("orders_passes"), None) if "orders_passes" in item else None,
+            system_one=item.get("system_one"),
             cache_line_sources=_cache_line_sources(item.get("cache_line_sources"), defaults.cache_line_sources),
             models=dict(item.get("models") or {}),
         )
@@ -360,6 +482,7 @@ def load_config(path: str | None = None) -> AppConfig:
         default_route=str(raw.get("default_route", "") or (next(iter(routes)) if routes else "")),
         storage=storage,
         reranker=reranker_cfg,
+        system_one=system_one_cfg,
         defaults=defaults,
         routes=routes,
     )
