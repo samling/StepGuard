@@ -682,7 +682,10 @@ class WorkflowPolicy:
                 next_read = tracker.hint(active)
                 if next_read and checks in ("guide", "adaptive"):
                     hint = next_read
-            if hint == FOLLOW and not features.enabled("skill_guides"):
+            # In guide-only (tail_only) mode, never inject generic FOLLOW boilerplate at the tail:
+            # an ephemeral message after the last tool result shifts the prefix on every turn and
+            # busts upstream KV/prompt caches. Only emit concrete unread-guide reminders.
+            if hint == FOLLOW and (tail_only or not features.enabled("skill_guides")):
                 hint = ""
             if hint:
                 end = max(idx, through)

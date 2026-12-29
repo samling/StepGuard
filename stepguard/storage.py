@@ -86,6 +86,7 @@ class KnownCache:
         self._on_change = on_change
         self._mem: OrderedDict[str, object] = OrderedDict()
         self._meta: dict[str, tuple[str, str, RuleSource]] = {}
+        self._source_links: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
         self.hits = 0
         self.misses = 0
         self._load()
@@ -112,6 +113,15 @@ class KnownCache:
                         self._meta[k] = (kind or "", preview or "", RuleSource(*source))
                     except ValueError:
                         continue
+                with suppress(sqlite3.Error):
+                    for k, stype, role, skill, spath in conn.execute(
+                        "SELECT key, source_type, role, skill, source_path FROM known_cache_sources"
+                    ).fetchall():
+                        if k in self._mem:
+                            self._source_links.setdefault(k, {})[(stype or "", skill or "")] = (
+                                role or "",
+                                spath or "",
+                            )
             except sqlite3.Error as exc:
                 logger.warning("known_cache=load_failed cause=%s", type(exc).__name__)
 
@@ -120,12 +130,26 @@ class KnownCache:
         with self._lock:
             self._mem.clear()
             self._meta.clear()
+            self._source_links.clear()
             self._load()
+
+    def _collect_new_links_locked(self, pairs) -> list[tuple[str, str, str, str, str]]:
+        """Record new (key, source_type, skill) associations in memory and return rows to persist."""
+        to_insert = []
+        for k, source in pairs:
+            if not source or source.source_type == "legacy" or k not in self._mem:
+                continue
+            links = self._source_links.setdefault(k, {})
+            link_key = (source.source_type, source.skill)
+            if link_key not in links:
+                links[link_key] = (source.role, source.source_path)
+                to_insert.append((k, source.source_type, source.role, source.skill, source.source_path))
+        return to_insert
 
     def __contains__(self, key):
         return key in self.lookup_keys([key])
 
-    def lookup_keys(self, keys):
+    def lookup_keys(self, keys, sources_by_key=None):
         """Count one probe per classification. Batch the disk writes for a prompt."""
         keys = set(keys)
         with self._lock:
@@ -135,6 +159,14 @@ class KnownCache:
             misses = len(keys) - len(hits)
             self.hits += len(hits)
             self.misses += misses
+            new_links = []
+            if sources_by_key and hits:
+                pairs = [
+                    (k, src)
+                    for k in hits
+                    for src in (sources_by_key.get(k) or ())
+                ]
+                new_links = self._collect_new_links_locked(pairs)
             conn = self._conn_fn()
             if keys and conn is not None:
                 now = time.time()
@@ -148,6 +180,12 @@ class KnownCache:
                         )
                         conn.execute("UPDATE cache_revision SET hits=hits+?, misses=misses+? WHERE id=1",
                                      (len(hits), misses))
+                        if new_links:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO known_cache_sources "
+                                "(key, source_type, role, skill, source_path) VALUES (?, ?, ?, ?, ?)",
+                                new_links,
+                            )
                 except sqlite3.Error as exc:
                     logger.warning("known_cache=usage_failed cause=%s", type(exc).__name__)
             return hits
@@ -174,9 +212,14 @@ class KnownCache:
                         "WHERE (hits = 0 AND touched < ?) OR (COALESCE(last_used, touched) < ?)",
                         (unused_cutoff, stale_cutoff),
                     )
+                    conn.execute(
+                        "DELETE FROM known_cache_sources WHERE key IN (SELECT value FROM json_each(?))",
+                        (json.dumps(keys),),
+                    )
                 for key in keys:
                     self._mem.pop(key, None)
                     self._meta.pop(key, None)
+                    self._source_links.pop(key, None)
             except sqlite3.Error as exc:
                 logger.warning("known_cache=prune_failed cause=%s", type(exc).__name__)
                 return 0
@@ -222,10 +265,12 @@ class KnownCache:
             self._mem[key] = value
             self._mem.move_to_end(key)
             self._meta[key] = (kind, clean_preview, source)
+            new_links = self._collect_new_links_locked([(key, source)])
             evicted = []
             while len(self._mem) > self.capacity:
                 old_k, _ = self._mem.popitem(last=False)
                 self._meta.pop(old_k, None)
+                self._source_links.pop(old_k, None)
                 evicted.append(old_k)
             conn = self._conn_fn()
             if conn is not None:
@@ -240,8 +285,15 @@ class KnownCache:
                         (key, raw, kind, clean_preview, now, source.source_type, source.role,
                          source.skill, source.source_path, source.version),
                     )
+                    if new_links:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO known_cache_sources "
+                            "(key, source_type, role, skill, source_path) VALUES (?, ?, ?, ?, ?)",
+                            new_links,
+                        )
                     if evicted:
                         conn.executemany("DELETE FROM known_cache WHERE key = ?", [(k,) for k in evicted])
+                        conn.executemany("DELETE FROM known_cache_sources WHERE key = ?", [(k,) for k in evicted])
                     conn.commit()
                 except (sqlite3.Error, TypeError, ValueError) as exc:
                     logger.warning("known_cache=write_failed cause=%s", type(exc).__name__)
@@ -254,6 +306,7 @@ class KnownCache:
         with self._lock:
             key, val = self._mem.popitem(last=last)
             self._meta.pop(key, None)
+            self._source_links.pop(key, None)
             self._delete_db(key)
         self._notify("delete", key)
         return key, val
@@ -278,6 +331,7 @@ class KnownCache:
                             except (TypeError, ValueError):
                                 val = row[0]
             self._meta.pop(key, None)
+            self._source_links.pop(key, None)
             if existed:
                 self._delete_db(key)
         if existed:
@@ -291,16 +345,19 @@ class KnownCache:
         if conn is not None:
             with suppress(sqlite3.Error):
                 conn.execute("DELETE FROM known_cache WHERE key = ?", (key,))
+                conn.execute("DELETE FROM known_cache_sources WHERE key = ?", (key,))
                 conn.commit()
 
     def clear(self):
         with self._lock:
             self._mem.clear()
             self._meta.clear()
+            self._source_links.clear()
             conn = self._conn_fn()
             if conn is not None:
                 with suppress(sqlite3.Error):
                     conn.execute("DELETE FROM known_cache")
+                    conn.execute("DELETE FROM known_cache_sources")
                     conn.commit()
         self._notify("clear")
 
@@ -310,9 +367,31 @@ class KnownCache:
     def skill_counts(self):
         """Count entries a skill reset can remove. A legacy label alone gives a count of zero."""
         with self._lock:
-            return dict(self._conn_fn().execute(
-                "SELECT skill, SUM(source_type != 'legacy') FROM known_cache "
-                "WHERE skill != '' GROUP BY skill ORDER BY skill"
+            conn = self._conn_fn()
+            if conn is None:
+                counts: Counter = Counter()
+                seen: set[str] = set()
+                for key, (_, _, src) in self._meta.items():
+                    if src.skill:
+                        seen.add(src.skill)
+                        if src.source_type != "legacy":
+                            counts[src.skill] += 1
+                    if src.source_type != "legacy":
+                        for _, sk in self._source_links.get(key, ()):
+                            if sk and sk != src.skill:
+                                seen.add(sk)
+                                counts[sk] += 1
+                return {sk: counts[sk] for sk in sorted(seen)}
+            return dict(conn.execute(
+                "SELECT skill, COUNT(DISTINCT CASE WHEN is_current THEN key END) FROM ("
+                "  SELECT skill, key, (source_type != 'legacy') AS is_current "
+                "  FROM known_cache WHERE skill != '' "
+                "  UNION "
+                "  SELECT s.skill, s.key, 1 AS is_current "
+                "  FROM known_cache_sources s "
+                "  JOIN known_cache k ON k.key = s.key "
+                "  WHERE s.skill != '' AND k.source_type != 'legacy'"
+                ") GROUP BY skill ORDER BY skill"
             ))
 
     def label_legacy(self, key, skill):
@@ -336,10 +415,33 @@ class KnownCache:
         """Keep historical labels separate from the skill's guide and reference cache."""
         if not skill or not skill.strip():
             raise ValueError("A skill name is required")
-        return self._remove_entries(
-            "DELETE FROM known_cache WHERE skill = ? AND source_type != 'legacy'",
-            (skill,), "invalidate_skill", skill,
-        )
+        with self._lock:
+            conn = self._conn_fn()
+            with conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT k.key FROM known_cache k "
+                    "LEFT JOIN known_cache_sources s ON s.key = k.key "
+                    "WHERE k.source_type != 'legacy' AND (k.skill = ? OR s.skill = ?)",
+                    (skill, skill),
+                ).fetchall()
+                keys = [row[0] for row in rows]
+                count = len(keys)
+                if keys:
+                    encoded = json.dumps(keys)
+                    conn.execute(
+                        "DELETE FROM known_cache WHERE key IN (SELECT value FROM json_each(?))",
+                        (encoded,),
+                    )
+                    conn.execute(
+                        "DELETE FROM known_cache_sources WHERE key IN (SELECT value FROM json_each(?))",
+                        (encoded,),
+                    )
+                    conn.execute("UPDATE cache_revision SET rev=rev+1 WHERE id=1")
+            if count:
+                self.reload()
+        if count:
+            self._notify("invalidate_skill", skill)
+        return count
 
     def clear_legacy(self):
         return self._remove_entries("DELETE FROM known_cache WHERE source_type = 'legacy'", (), "clear_legacy")
@@ -364,32 +466,76 @@ class KnownCache:
         items = []
         with self._lock:
             if conn is not None:
-                sql = ("SELECT key, value, kind, preview, touched, hits, last_used, "
-                       "source_type, role, skill, source_path, version FROM known_cache WHERE 1=1")
+                sql = ("SELECT k.key, k.value, k.kind, k.preview, k.touched, k.hits, k.last_used, "
+                       "k.source_type, k.role, k.skill, k.source_path, k.version FROM known_cache k WHERE 1=1")
                 params = []
-                if skill:
-                    sql += " AND skill = ?"
-                    params.append(skill)
-                if source_type == "current":
-                    sql += " AND source_type != 'legacy'"
-                elif source_type:
-                    sql += " AND source_type = ?"
-                    params.append(source_type)
+                if source_type == "legacy":
+                    sql += " AND k.source_type = 'legacy'"
+                    if skill:
+                        sql += " AND k.skill = ?"
+                        params.append(skill)
+                else:
+                    if source_type == "current":
+                        sql += " AND k.source_type != 'legacy'"
+                    if skill or (source_type and source_type != "current"):
+                        direct_parts = []
+                        direct_params = []
+                        link_parts = ["s.key = k.key"]
+                        link_params = []
+                        if skill:
+                            direct_parts.append("k.skill = ?")
+                            direct_params.append(skill)
+                            link_parts.append("s.skill = ?")
+                            link_params.append(skill)
+                        if source_type and source_type != "current":
+                            direct_parts.append("k.source_type = ?")
+                            direct_params.append(source_type)
+                            link_parts.append("s.source_type = ?")
+                            link_params.append(source_type)
+                        sql += (
+                            f" AND (({' AND '.join(direct_parts)}) OR "
+                            f"(k.source_type != 'legacy' AND EXISTS (SELECT 1 FROM known_cache_sources s "
+                            f"WHERE {' AND '.join(link_parts)})))"
+                        )
+                        params.extend(direct_params)
+                        params.extend(link_params)
                 if kfilter:
-                    sql += " AND lower(kind) = ?"
+                    sql += " AND lower(k.kind) = ?"
                     params.append(kfilter)
                 if q:
-                    sql += " AND (lower(preview) LIKE ? OR lower(value) LIKE ? OR key LIKE ? OR lower(skill) LIKE ? OR lower(source_path) LIKE ?)"
                     like = f"%{q}%"
-                    params.extend([like] * 5)
+                    sql += (
+                        " AND (lower(k.preview) LIKE ? OR lower(k.value) LIKE ? OR k.key LIKE ? "
+                        "OR lower(k.skill) LIKE ? OR lower(k.source_path) LIKE ? "
+                        "OR EXISTS (SELECT 1 FROM known_cache_sources s WHERE s.key = k.key "
+                        "AND (lower(s.skill) LIKE ? OR lower(s.source_path) LIKE ?)))"
+                    )
+                    params.extend([like] * 7)
                 if non_empty_only:
-                    sql += " AND value NOT IN ('[]', '{}', 'false', 'null')"
-                sql += " ORDER BY touched DESC"
+                    sql += " AND k.value NOT IN ('[]', '{}', 'false', 'null')"
+                sql += " ORDER BY k.touched DESC"
                 if limit is not None:
                     sql += " LIMIT ?"
                     params.append(max(1, min(5000, int(limit))))
-                for k, raw, knd, prev, touched, hits, last_used, *source in conn.execute(sql, params):
+                rows = conn.execute(sql, params).fetchall()
+                link_overrides = {}
+                if rows and (skill or (source_type and source_type not in ("", "current", "legacy"))):
+                    l_sql = "SELECT key, source_type, role, skill, source_path FROM known_cache_sources WHERE key IN (SELECT value FROM json_each(?))"
+                    l_params = [json.dumps([r[0] for r in rows])]
+                    if skill:
+                        l_sql += " AND skill = ?"
+                        l_params.append(skill)
+                    if source_type and source_type not in ("", "current", "legacy"):
+                        l_sql += " AND source_type = ?"
+                        l_params.append(source_type)
+                    for lk, lstype, lrole, lskill, lspath in conn.execute(l_sql, l_params).fetchall():
+                        link_overrides.setdefault(lk, (lstype, lrole, lskill, lspath))
+                for k, raw, knd, prev, touched, hits, last_used, *source in rows:
                     with suppress(ValueError):
+                        src = RuleSource(*source)
+                        if k in link_overrides and src.source_type != "legacy":
+                            lstype, lrole, lskill, lspath = link_overrides[k]
+                            src = RuleSource(lstype, lrole, lskill, lspath, src.version)
                         items.append(
                             {
                                 "key": k,
@@ -399,19 +545,37 @@ class KnownCache:
                                 "touched": touched,
                                 "hits": hits,
                                 "last_used": last_used,
-                                **asdict(RuleSource(*source)),
+                                **asdict(src),
                             }
                         )
             else:
                 for k in reversed(list(self._mem.keys())):
                     val = self._mem[k]
                     knd, prev, source = self._meta[k]
-                    if skill and source.skill != skill:
-                        continue
-                    if source_type == "current" and source.source_type == "legacy":
-                        continue
-                    if source_type not in ("", "current", source.source_type):
-                        continue
+                    if source_type == "legacy":
+                        if source.source_type != "legacy" or (skill and source.skill != skill):
+                            continue
+                        display = source
+                    else:
+                        if source_type == "current" and source.source_type == "legacy":
+                            continue
+                        display = source
+                        if skill or (source_type and source_type != "current"):
+                            direct_ok = (not skill or source.skill == skill) and (
+                                source_type in ("", "current") or source.source_type == source_type
+                            )
+                            if not direct_ok:
+                                matched_link = None
+                                if source.source_type != "legacy":
+                                    for (lstype, lskill), (lrole, lspath) in self._source_links.get(k, {}).items():
+                                        if (not skill or lskill == skill) and (
+                                            source_type in ("", "current") or lstype == source_type
+                                        ):
+                                            matched_link = RuleSource(lstype, lrole, lskill, lspath, source.version)
+                                            break
+                                if matched_link is None:
+                                    continue
+                                display = matched_link
                     if kfilter and knd.lower() != kfilter:
                         continue
                     if non_empty_only and val in ([], {}, False, None):
@@ -420,7 +584,7 @@ class KnownCache:
                     if q and q not in prev.lower() and q not in raw.lower() and q not in k:
                         continue
                     items.append({"key": k, "kind": knd, "preview": prev, "value": val,
-                                  "touched": 0.0, "hits": 0, "last_used": None, **asdict(source)})
+                                  "touched": 0.0, "hits": 0, "last_used": None, **asdict(display)})
                     if limit is not None and len(items) >= limit:
                         break
         return items
@@ -479,6 +643,16 @@ CREATE TABLE IF NOT EXISTS known_cache (
 CREATE INDEX IF NOT EXISTS idx_known_touched ON known_cache(touched);
 CREATE INDEX IF NOT EXISTS idx_known_kind ON known_cache(kind);
 
+CREATE TABLE IF NOT EXISTS known_cache_sources (
+    key TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    skill TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (key, source_type, skill)
+);
+CREATE INDEX IF NOT EXISTS idx_kcs_skill ON known_cache_sources(skill);
+
 CREATE TABLE IF NOT EXISTS traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at REAL NOT NULL,
@@ -514,7 +688,11 @@ CREATE TABLE IF NOT EXISTS traces (
     workflow_stage TEXT NOT NULL DEFAULT '',
     workflow_notices INTEGER NOT NULL DEFAULT 0,
     finish_reason TEXT NOT NULL DEFAULT '',
-    error TEXT
+    error TEXT,
+    rule_sources_json TEXT NOT NULL DEFAULT '{}',
+    classifier_sources_json TEXT NOT NULL DEFAULT '[]',
+    check_tier TEXT NOT NULL DEFAULT '',
+    tier_details_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, created_at);
@@ -693,9 +871,13 @@ class Storage:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             for table, fields in {
-                "traces": {"finish_reason": "TEXT NOT NULL DEFAULT ''",
-                           "rule_sources_json": "TEXT NOT NULL DEFAULT '{}'",
-                           "classifier_sources_json": "TEXT NOT NULL DEFAULT '[]'"},
+                "traces": {
+                    "finish_reason": "TEXT NOT NULL DEFAULT ''",
+                    "rule_sources_json": "TEXT NOT NULL DEFAULT '{}'",
+                    "classifier_sources_json": "TEXT NOT NULL DEFAULT '[]'",
+                    "check_tier": "TEXT NOT NULL DEFAULT ''",
+                    "tier_details_json": "TEXT NOT NULL DEFAULT '{}'",
+                },
                 "known_cache": {
                     "source_type": "TEXT NOT NULL DEFAULT 'legacy'",
                     "role": "TEXT NOT NULL DEFAULT ''",
@@ -738,6 +920,8 @@ class Storage:
         second_calls = row.get("second_calls")
         raw_broken = row.get("broken_count")
         broken_count = len(broken_lines) if raw_broken is None else int(raw_broken)
+        check_tier = str(row.get("check_tier") or "")[:20]
+        tier_details = row.get("tier_details") or {}
         payload = (
             now,
             str(row.get("session_id") or ""),
@@ -775,6 +959,8 @@ class Storage:
             (str(row["error"])[:200] if row.get("error") else None),
             json.dumps(rule_sources, ensure_ascii=False),
             json.dumps(classifier_sources, ensure_ascii=False),
+            check_tier,
+            json.dumps(tier_details, ensure_ascii=False),
         )
         trace_id = 0
         with self._lock:
@@ -788,8 +974,9 @@ class Storage:
                         check_ms, total_ms, classifier_calls, classifier_prompt_tokens,
                         classifier_completion_tokens, classifier_cached_tokens, main_prompt_tokens,
                         main_completion_tokens, hidden_retry_tokens, known_hits, known_misses,
-                        workflow_stage, workflow_notices, finish_reason, error, rule_sources_json, classifier_sources_json
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        workflow_stage, workflow_notices, finish_reason, error, rule_sources_json,
+                        classifier_sources_json, check_tier, tier_details_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     payload,
                 )
@@ -815,6 +1002,8 @@ class Storage:
                                 "lines": broken_lines,
                                 "rule_sources": rule_sources,
                                 "classifier_sources": classifier_sources,
+                                "check_tier": check_tier,
+                                "tier_details": tier_details,
                                 "why": why,
                                 "seconds": round(payload[19] / 1000.0, 2),
                                 "second": second_calls,
@@ -850,6 +1039,8 @@ class Storage:
             "total_ms": payload[20],
             "classifier_calls": payload[21],
             "classifier_sources": classifier_sources,
+            "check_tier": check_tier,
+            "tier_details": tier_details,
             "hidden_retry_tokens": payload[27],
             "finish_reason": payload[32],
             "error": payload[33],
@@ -907,6 +1098,7 @@ class Storage:
             ("why_json", "why"),
             ("reasons_json", "reasons"),
             ("second_calls_json", "second_calls"),
+            ("tier_details_json", "tier_details"),
         ):
             raw = rec.pop(src, None)
             if raw is None:
@@ -988,8 +1180,12 @@ class Storage:
         rule_query="",
         skill="",
         source_id="",
+        check_tier="",
     ):
         where, params = self._where(window_s, route, model, client, session_id, only_refused)
+        if check_tier:
+            where += " AND check_tier = ?"
+            params.append(check_tier)
         if source_id == "legacy":
             # A single trace may contain both labeled and unlabeled legacy rules.
             where += """ AND EXISTS (SELECT 1 FROM json_each(broken_lines_json) AS rule
@@ -1027,6 +1223,7 @@ class Storage:
         rule_query="",
         skill="",
         source_id="",
+        check_tier="",
     ) -> int:
         where, params = self._trace_filter(
             window_s=window_s,
@@ -1038,6 +1235,7 @@ class Storage:
             rule_query=rule_query,
             skill=skill,
             source_id=source_id,
+            check_tier=check_tier,
         )
         with self._lock:
             conn = self._conn
@@ -1059,6 +1257,7 @@ class Storage:
         rule_query="",
         skill="",
         source_id="",
+        check_tier="",
         limit=100,
         offset=0,
     ):
@@ -1072,6 +1271,7 @@ class Storage:
             rule_query=rule_query,
             skill=skill,
             source_id=source_id,
+            check_tier=check_tier,
         )
         off = max(0, int(offset))
         sql = f"SELECT * FROM traces WHERE {where} ORDER BY created_at DESC, id DESC"  # noqa: S608
@@ -1253,7 +1453,7 @@ class Storage:
                 SELECT created_at, kind, broken_count, overruled, check_ms, total_ms,
                        classifier_calls, classifier_prompt_tokens, classifier_completion_tokens,
                        classifier_cached_tokens, main_prompt_tokens, main_completion_tokens,
-                       hidden_retry_tokens, known_hits, known_misses, error
+                       hidden_retry_tokens, known_hits, known_misses, error, check_tier
                 FROM traces
                 WHERE {where}
                 ORDER BY created_at ASC
@@ -1278,6 +1478,12 @@ class Storage:
         known_hits = sum(r[13] for r in rows)
         known_misses = sum(r[14] for r in rows)
         known_total = known_hits + known_misses
+        tier_counts = Counter(r[16] for r in checked if r[16])
+        local_only = tier_counts.get("local", 0)
+        s1_only = tier_counts.get("s1", 0)
+        s1_to_s2 = tier_counts.get("s1_to_s2", 0)
+        s2_only = tier_counts.get("s2", 0)
+        s1_gated = s1_only + s1_to_s2
 
         # Build ~24 time buckets across window
         buckets = []
@@ -1336,6 +1542,13 @@ class Storage:
                 "window_misses": known_misses,
                 "window_hit_rate": round(known_hits / known_total, 4) if known_total else None,
             },
+            "tiers": {
+                "local": local_only,
+                "s1": s1_only,
+                "s1_to_s2": s1_to_s2,
+                "s2": s2_only,
+                "s1_fast_pass_rate": round(s1_only / s1_gated, 4) if s1_gated else None,
+            },
             "series": buckets,
             "facets": facets,
             "sse_clients": self.bus.subscriber_count,
@@ -1374,5 +1587,11 @@ class Storage:
             "# HELP stepguard_known_cache_entries Number of cached static rule classifications.",
             "# TYPE stepguard_known_cache_entries gauge",
             f"stepguard_known_cache_entries {s['cache']['size']}",
+            "# HELP stepguard_checks_by_tier_total Checked steps by execution tier (local, s1, s1_to_s2, s2).",
+            "# TYPE stepguard_checks_by_tier_total counter",
+            f'stepguard_checks_by_tier_total{{tier="local"}} {s["tiers"]["local"]}',
+            f'stepguard_checks_by_tier_total{{tier="s1"}} {s["tiers"]["s1"]}',
+            f'stepguard_checks_by_tier_total{{tier="s1_to_s2"}} {s["tiers"]["s1_to_s2"]}',
+            f'stepguard_checks_by_tier_total{{tier="s2"}} {s["tiers"]["s2"]}',
         ]
         return "\n".join(lines) + "\n"

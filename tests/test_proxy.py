@@ -4,7 +4,7 @@ import json
 import unittest
 import httpx
 
-from stepguard import step_check
+from stepguard import __version__, step_check
 from stepguard.config import AppConfig, DefaultsConfig, RouteConfig
 from stepguard.proxy import create_proxy_app
 from stepguard.storage import Storage
@@ -132,13 +132,13 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
         self.storage.close()
 
     def _make_app(self, handler, *, route_overrides=None, defaults=None):
-        route = RouteConfig(
-            name="spark",
-            upstream_base="http://upstream.local/v1",
-            api_key="upstream-key",
-            classifier_model="lite-cls",
+        opts = {
+            "upstream_base": "http://upstream.local/v1",
+            "api_key": "upstream-key",
+            "classifier_model": "lite-cls",
             **(route_overrides or {}),
-        )
+        }
+        route = RouteConfig(name="spark", **opts)
         cfg = AppConfig(
             default_route="spark",
             defaults=defaults or DefaultsConfig(step_check=True, workflow_checks="off", sum_retry_usage=True),
@@ -160,6 +160,7 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sg") as client:
                 r = await client.get("/health")
                 self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["version"], __version__)
                 self.assertEqual(r.json()["routes"], ["spark"])
 
                 m1 = await client.get("/v1/models")
@@ -260,7 +261,8 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ev1["broken_count"], 1)
                 self.assertEqual(ev1["rule_sources"][RULE][0]["source_type"], "system")
                 usage = {u["source_type"]: u for u in ev1["classifier_sources"]}
-                self.assertEqual(set(usage), {"system", "user", "shared"})
+                # Plain user prompt ("Inspect README.md") is skipped by pre-filters -> 0 wasted user classifier calls.
+                self.assertEqual(set(usage), {"system", "shared"})
                 self.assertEqual(usage["shared"]["calls"], 1)
                 self.assertEqual(sum(u["calls"] for u in usage.values()), ev1["classifier_calls"])
                 self.assertEqual(self.storage.top_rules()[0]["source_classifier_tokens"], usage["system"]["calls"] * 60)
@@ -739,6 +741,31 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 first_input = seen_upstream_inputs[0]
                 self.assertEqual(first_input[-1]["role"], "system")
                 self.assertIn("references/triage.md", first_input[-1]["content"])
+
+                # Once the required guide is already read, tail_only mode must NOT inject generic FOLLOW
+                # boilerplate at the tail (which would bust upstream KV/prompt caches on every turn).
+                seen_upstream_inputs.clear()
+                r2 = await client.post(
+                    "/r/spark/v1/responses",
+                    json={
+                        "model": "main-model",
+                        "instructions": (
+                            RULE
+                            + "\n<available_skills><skill><name>demo</name><description>Demo</description>"
+                            + "<location>/skills/demo/SKILL.md</location></skill></available_skills>"
+                        ),
+                        "tools": RESP_TOOLS,
+                        "input": [
+                            {"role": "user", "content": "Inspect foo.py"},
+                            {"role": "function_call", "call_id": "c0", "name": "read", "arguments": '{"path":"/skills/demo/SKILL.md"}'},
+                            {"type": "function_call_output", "call_id": "c0", "output": "**Read `references/triage.md` now and follow it.**"},
+                            {"role": "function_call", "call_id": "c1", "name": "read", "arguments": '{"path":"/skills/demo/references/triage.md"}'},
+                            {"type": "function_call_output", "call_id": "c1", "output": "Triage guide contents."},
+                        ],
+                    },
+                )
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(seen_upstream_inputs[0][-1]["type"], "function_call_output")
         finally:
             await mock_http.aclose()
             await upstream.aclose()
@@ -777,6 +804,69 @@ class ProxyE2ETests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(traces[0]["finish_reason"], "length")
                 self.assertEqual(traces[0]["answer_preview"], "Partial answer cut off")
                 self.assertEqual(traces[0]["main_completion_tokens"], 999)
+        finally:
+            await mock_http.aclose()
+            await upstream.aclose()
+
+    async def test_self_classifier_defers_read_ahead_until_after_reasoning_and_uses_single_orders_pass(self):
+        events_order = []
+        orders_calls = 0
+
+        def handler(req: httpx.Request):
+            nonlocal orders_calls
+            body = json.loads(req.content.decode())
+            if not body.get("stream"):
+                events_order.append("classifier")
+                prompt = body["messages"][0]["content"]
+                user_body = body["messages"][1]["content"]
+                if prompt == step_check.ORDERS:
+                    orders_calls += 1
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"role": "assistant", "content": _classifier_reply(prompt, user_body)}}]},
+                )
+
+            class _TrackedStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    import asyncio
+                    events_order.append("reasoning_start")
+                    chunks = [
+                        {"id": "self-1", "choices": [{"index": 0, "delta": {"reasoning_content": "Thinking..."}, "finish_reason": None}]},
+                        {"id": "self-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.py"}'}}]}, "finish_reason": None}]},
+                        {"id": "self-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    ]
+                    for c in chunks:
+                        yield f"data: {json.dumps(c)}\n\n".encode("utf-8")
+                        await asyncio.sleep(0)
+                    events_order.append("stream_end")
+                    yield b"data: [DONE]\n\n"
+
+            return httpx.Response(200, stream=_TrackedStream(), headers={"content-type": "text/event-stream"})
+
+        app, upstream, mock_http = self._make_app(handler, route_overrides={"classifier_model": "self"})
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sg") as client:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "hy4.1-flash",
+                        "stream": True,
+                        "tools": CHAT_TOOLS,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Run tests before committing.\nVerify lint after editing.",
+                            },
+                            {"role": "user", "content": "Read a.py"},
+                        ],
+                    },
+                )
+                self.assertEqual(r.status_code, 200)
+                # No classifier calls fire before the reasoning/tool stream finishes!
+                self.assertEqual(events_order[0], "reasoning_start")
+                self.assertLess(events_order.index("stream_end"), events_order.index("classifier"))
+                # Self classifier defaults to 1 ORDERS pass instead of 2.
+                self.assertEqual(orders_calls, 1)
         finally:
             await mock_http.aclose()
             await upstream.aclose()

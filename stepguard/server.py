@@ -9,7 +9,7 @@ from contextlib import suppress
 
 import uvicorn
 
-from . import reranker, step_check
+from . import reranker, step_check, system_one
 from .admin import create_admin_app
 from .config import AppConfig, load_config
 from .proxy import create_proxy_app
@@ -31,6 +31,21 @@ def configure_reranker(cfg: AppConfig):
     reranker.RERANKER_RULE_MIN_SCORE = rr.rule_min_score
 
 
+def configure_system_one(cfg: AppConfig):
+    s1 = cfg.system_one
+    system_one.SYSTEM_ONE_URL = s1.url
+    system_one.SYSTEM_ONE_MODEL = s1.model
+    system_one.SYSTEM_ONE_API_KEY = s1.api_key
+    system_one.SYSTEM_ONE_TIMEOUT_S = s1.timeout_s
+    system_one.SYSTEM_ONE_AUDIT_PASS_MAX_PROB = s1.audit_pass_max_prob
+    system_one.SYSTEM_ONE_CHOICE_MIN_PROB = s1.choice_min_prob
+    system_one.SYSTEM_ONE_GATE_AUDIT = s1.gate_audit
+    system_one.SYSTEM_ONE_GATE_ORDERS = s1.gate_orders
+    system_one.SYSTEM_ONE_GATE_ANSWERS = s1.gate_answers
+    system_one.SYSTEM_ONE_ROUTE_SKILLS = s1.route_skills
+    system_one.SYSTEM_ONE_CLASSIFY_TIME = s1.classify_time
+
+
 def build_storage(cfg: AppConfig) -> Storage:
     return Storage(
         cfg.storage.db_path,
@@ -45,6 +60,7 @@ def build_storage(cfg: AppConfig) -> Storage:
 async def run_proxy_server(cfg: AppConfig):
     """Run only the inference proxy service (:4010)."""
     configure_reranker(cfg)
+    configure_system_one(cfg)
     storage = build_storage(cfg)
     step_check.bind_storage(storage)
     upstream = UpstreamClient()
@@ -80,6 +96,7 @@ async def run_proxy_server(cfg: AppConfig):
     finally:
         await upstream.aclose()
         await reranker.aclose()
+        await system_one.aclose()
         storage.close()
 
 
@@ -87,6 +104,7 @@ async def run_servers(cfg: AppConfig):
     # Legacy single-process mode: inference proxy + admin UI sharing one Storage object.
     started_at = time.time()
     configure_reranker(cfg)
+    configure_system_one(cfg)
     storage = build_storage(cfg)
     step_check.bind_storage(storage)
     upstream = UpstreamClient()
@@ -141,6 +159,7 @@ async def run_servers(cfg: AppConfig):
     finally:
         await upstream.aclose()
         await reranker.aclose()
+        await system_one.aclose()
         storage.close()
 
 

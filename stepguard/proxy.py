@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import step_check
+from . import __version__, step_check
 from .config import AppConfig, EffectivePolicy
 from .helpers import (
     extract_catalog_skills,
@@ -287,6 +287,9 @@ class StepGuardProxy:
             hold_max_chars=eff.hold_max_chars,
             concurrency=eff.concurrency,
             cache_line_sources=eff.cache_line_sources,
+            eager_read_ahead=eff.eager_read_ahead,
+            orders_passes=eff.orders_passes,
+            use_system_one=eff.system_one,
         )
 
         def usage_split() -> tuple[UsageAcc, UsageAcc]:
@@ -351,6 +354,8 @@ class StepGuardProxy:
                             "check_ms": int(round((rec.get("seconds") or 0) * 1000)),
                             "total_ms": total_ms if is_last else 0,
                             "classifier_sources": rec["classifier_sources"],
+                            "check_tier": rec.get("check_tier") or "",
+                            "tier_details": rec.get("tier_details") or {},
                             "main_prompt_tokens": main_p if is_last else 0,
                             "main_completion_tokens": main_c if is_last else 0,
                             "hidden_retry_tokens": hidden if is_last else 0,
@@ -400,7 +405,8 @@ class StepGuardProxy:
                 )
 
             try:
-                checker.read_ahead()
+                if eff.eager_read_ahead:
+                    checker.read_ahead()
                 first_u = UsageAcc()
                 attempt_usages.append(first_u)
                 first_resp = await self.upstream.complete(
@@ -637,7 +643,7 @@ def create_proxy_app(config: AppConfig, storage: Storage, upstream: UpstreamClie
     proxy = StepGuardProxy(config, storage, upstream)
 
     async def health(_request: Request):
-        return JSONResponse({"status": "ok", "routes": sorted(config.routes.keys())})
+        return JSONResponse({"status": "ok", "version": __version__, "routes": sorted(config.routes.keys())})
 
     async def chat(request: Request):
         return await proxy.handle_inference(request, responses=False)

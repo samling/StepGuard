@@ -11,6 +11,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from . import __version__
 from .config import AppConfig
 from .storage import Storage
 from .workflow_policy import NAME
@@ -50,7 +51,8 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
 
     async def index(_request: Request):
         if UI_FILE.exists():
-            return HTMLResponse(UI_FILE.read_text(encoding="utf-8"))
+            html = UI_FILE.read_text(encoding="utf-8").replace("__STEPGUARD_VERSION__", __version__)
+            return HTMLResponse(html)
         return HTMLResponse("<h1>StepGuard UI not found</h1>", status_code=500)
 
     async def favicon_svg(_request: Request):
@@ -82,6 +84,7 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
             {
                 "status": "ok",
                 "service": "admin",
+                "version": __version__,
                 "uptime_s": round(time.time() - boot_ts, 1),
                 "routes": sorted(config.routes.keys()),
                 "cache": storage.known.stats(),
@@ -90,7 +93,7 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
         )
 
     async def get_config(_request: Request):
-        return JSONResponse(config.sanitized_dict())
+        return JSONResponse({"version": __version__, **config.sanitized_dict()})
 
     async def get_summary(request: Request):
         qp = request.query_params
@@ -159,6 +162,7 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
             "rule_query": qp.get("rule", ""),
             "skill": qp.get("skill", ""),
             "source_id": qp.get("source_id", ""),
+            "check_tier": qp.get("tier", ""),
         }
         traces = storage.list_traces(**filters, limit=limit, offset=offset)
         total = storage.count_traces(**filters)
@@ -220,6 +224,7 @@ def create_admin_app(config: AppConfig, storage: Storage, started_at: float | No
                 rule_query=qp.get("rule", qp.get("rule_query", "")),
                 skill=qp.get("skill", ""),
                 source_id=qp.get("source_id", ""),
+                check_tier=qp.get("tier", ""),
                 limit=None,
                 offset=0,
             )

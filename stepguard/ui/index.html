@@ -42,6 +42,11 @@
   .brand .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); transition: background 0.2s; }
   .brand .dot.live { background: var(--green); box-shadow: 0 0 8px rgba(166,227,161,0.7); }
   .brand .sub { font-weight: 500; font-size: 11.5px; color: var(--subtext); }
+  .brand .ver {
+    font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--subtext);
+    background: var(--surface0); border: 1px solid var(--border);
+    padding: 1px 6px; border-radius: 5px;
+  }
   nav { display: flex; gap: 4px; margin-left: 8px; }
   nav button {
     background: transparent; color: var(--subtext); border: 1px solid transparent;
@@ -73,13 +78,15 @@
   .tab { display: none; }
   .tab.active { display: block; }
 
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpis { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
   .card {
     background: var(--surface0); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
   }
-  .kpi-label { font-size: 11.5px; color: var(--subtext); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
-  .kpi-val { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
-  .kpi-sub { font-size: 12px; color: var(--subtext); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpis .card { padding: 11px 12px; min-width: 0; }
+  .kpi-label { font-size: 10.5px; color: var(--subtext); text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-val { font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.2; }
+  .kpi-sub { font-size: 11px; color: var(--subtext); margin-top: 4px; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  @media (max-width: 1120px) { .kpis { grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); } }
 
   .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin-bottom: 16px; }
   .card h3 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
@@ -124,6 +131,10 @@
   .b-ans { background: rgba(203,166,247,0.18); color: var(--mauve); }
   .b-err { background: rgba(250,179,135,0.18); color: var(--peach); }
   .b-dim { background: rgba(108,112,134,0.2); color: var(--subtext); }
+  .b-s1 { background: rgba(148,226,213,0.16); color: var(--teal); border: 1px solid rgba(148,226,213,0.32); }
+  .b-local { background: rgba(166,227,161,0.16); color: var(--green); border: 1px solid rgba(166,227,161,0.32); }
+  .b-s1s2 { background: rgba(250,179,135,0.16); color: var(--peach); border: 1px solid rgba(250,179,135,0.32); }
+  .b-s2 { background: rgba(137,180,250,0.16); color: var(--blue); border: 1px solid rgba(137,180,250,0.32); }
 
   .split { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
   @media (max-width: 980px) { .split { grid-template-columns: 1fr; } }
@@ -302,6 +313,7 @@
   <div class="brand">
     <span class="dot" id="sse-dot" title="Live SSE status"></span>
     <span>StepGuard</span>
+    <span class="ver" id="app-version" title="StepGuard version">v__STEPGUARD_VERSION__</span>
     <span class="sub" id="sse-label">connecting…</span>
   </div>
   <nav id="tabs">
@@ -391,6 +403,13 @@
         <label style="font-size:12px;color:var(--subtext);display:flex;align-items:center;gap:5px;margin-left:10px">
           <input type="checkbox" id="live-refused-only" /> Refused only
         </label>
+        <select id="live-tier" aria-label="Filter live checks by tier">
+          <option value="">All tiers</option>
+          <option value="local">Local (0ms)</option>
+          <option value="s1">System-1</option>
+          <option value="s1_to_s2">S1 → S2</option>
+          <option value="s2">System-2</option>
+        </select>
         <span style="font-size:12px;color:var(--subtext);margin-left:10px">Rows per page</span>
         <select id="live-page-size">
           <option value="25">25</option>
@@ -403,11 +422,11 @@
         <table>
           <thead>
             <tr>
-              <th>Time</th><th>Status</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
+              <th>Time</th><th>Status</th><th>Tier</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
               <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Hidden tok</th>
             </tr>
           </thead>
-          <tbody id="live-tbody"><tr><td colspan="11" class="empty">Waiting for live checks…</td></tr></tbody>
+          <tbody id="live-tbody"><tr><td colspan="12" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
       <div class="pager" id="live-pager"></div>
@@ -420,6 +439,13 @@
       <input type="search" id="sess-search" placeholder="Search sessions, prompts, models…" style="min-width:260px" />
       <input type="search" id="rule-filter" placeholder="Filter traces by rule text…" style="min-width:260px" />
       <input type="search" id="trace-skill" aria-label="Filter refusals by skill" placeholder="Exact skill name…" />
+      <select id="trace-tier" aria-label="Filter traces by check tier">
+        <option value="">All tiers</option>
+        <option value="local">Local (0ms)</option>
+        <option value="s1">System-1</option>
+        <option value="s1_to_s2">S1 → S2</option>
+        <option value="s2">System-2</option>
+      </select>
       <button class="btn" id="trace-source" hidden></button>
       <label style="font-size:12.5px;color:var(--subtext);display:flex;align-items:center;gap:5px">
         <input type="checkbox" id="only-refused" /> Refused only
@@ -488,7 +514,7 @@
         <button class="btn danger" id="btn-cache-clear">Clear All Cache</button>
       </div>
       <div id="cache-notice" role="status" style="color:var(--yellow)"></div>
-      <div class="skill-hint" id="cache-skill-note">The <strong>Skill</strong> column names the skill that supplied each instruction. Identical instructions from different skills are cached separately.</div>
+      <div class="skill-hint" id="cache-skill-note">The <strong>Skill</strong> column names a skill linked to each cached classification. Identical instructions share one canonical entry across trusted sources and models while keeping per-skill filtering and invalidation.</div>
       <div class="skill-hint" id="cache-hint"></div>
       <div class="skill-hint" id="legacy-hint" hidden>StepGuard never uses legacy entries for checks. If it sees the instruction again, it classifies it separately with its source. Removing legacy entries keeps current results and trace history.</div>
       <div id="cache-table-wrap"></div>
@@ -536,6 +562,7 @@ const state = {
   session_id: "",
   rule_query: "",
   source_id: "",
+  tier_filter: "",
   only_refused: false,
   liveEvents: [],
   liveClearedAt: 0,
@@ -604,6 +631,77 @@ function badgeFor(r) {
   if (r.broken_count > 0 && r.kind === "answer") return `<span class="badge b-ans">ANSWER HELD</span>`;
   if (r.broken_count > 0) return `<span class="badge b-ref">REFUSED (${r.broken_count})</span>`;
   return `<span class="badge b-pass">PASS</span>`;
+}
+
+function tierSummaryText(r) {
+  const details = r.tier_details || {};
+  const parts = [];
+  for (const ev of details.s1 || []) {
+    const bits = [];
+    if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
+    if (ev.p_shell != null) bits.push(`p_shell=${ev.p_shell}`);
+    if (ev.max_prob != null) bits.push(`max_p=${ev.max_prob}`);
+    if (ev.chosen != null) bits.push(`${ev.chosen} (${ev.prob ?? "?"})`);
+    if (ev.passed != null && ev.total != null) bits.push(`${ev.passed}/${ev.total} passed`);
+    if (ev.prompt_tokens != null) bits.push(`${fmtNum(ev.prompt_tokens)} tok`);
+    if (ev.ms != null) bits.push(fmtMs(ev.ms));
+    parts.push(`${ev.hook}: ${ev.outcome}${bits.length ? ` (${bits.join(", ")})` : ""}`);
+  }
+  if ((details.s2 || []).length) {
+    parts.push(`System-2: ${details.s2.join(", ")}`);
+  }
+  return parts.join(" · ");
+}
+
+function tierBadge(r, hideEmpty = false) {
+  const tier = r.check_tier || "";
+  const tip = tierSummaryText(r);
+  if (tier === "local") {
+    return `<span class="badge b-local" title="Zero-LLM deterministic pass (no candidate rules governed this step)">Local</span>`;
+  }
+  if (tier === "s1") {
+    return `<span class="badge b-s1" title="${esc(tip || "Handled by System-1 fast gate (0 System-2 checks)")}">System-1</span>`;
+  }
+  if (tier === "s1_to_s2") {
+    return `<span class="badge b-s1s2" title="${esc(tip || "System-1 escalated to System-2 generative classifier")}">S1 → S2</span>`;
+  }
+  if (tier === "s2") {
+    return `<span class="badge b-s2" title="${esc(tip || "Handled directly by System-2 generative classifier")}">System-2</span>`;
+  }
+  if (hideEmpty) return "";
+  return `<span class="badge b-dim" title="No tier recorded (legacy trace or passthrough)">—</span>`;
+}
+
+function renderTierBreakdown(t) {
+  const details = t.tier_details || {};
+  const s1 = details.s1 || [];
+  const s2 = details.s2 || [];
+  if (!s1.length && !s2.length) return "";
+  const formatSignal = (ev) => {
+    const bits = [];
+    if (ev.p_viol != null) bits.push(`p_viol=${ev.p_viol}`);
+    if (ev.p_shell != null) bits.push(`p_shell=${ev.p_shell}`);
+    if (ev.passed != null && ev.total != null) bits.push(`${ev.passed}/${ev.total} passed`);
+    if (ev.max_prob != null) bits.push(`max_p=${ev.max_prob}`);
+    if (ev.chosen != null) bits.push(`choice=${ev.chosen} (p=${ev.prob ?? "—"})`);
+    if (ev.cap != null) bits.push(`cap=${ev.cap}`);
+    if (ev.floor != null) bits.push(`floor=${ev.floor}`);
+    if (ev.error) bits.push(`error=${ev.error}`);
+    return bits.join(" · ") || "—";
+  };
+  const outcomeClass = (o) => o === "pass" ? "b-pass" : o === "error" ? "b-err" : "b-over";
+  return `<h4>Check Tier Breakdown</h4>
+    ${s1.length ? `<table>
+      <thead><tr><th>System-1 Hook</th><th>Outcome</th><th>Signal</th><th class="num">Prompt Tok</th><th class="num">Latency</th></tr></thead>
+      <tbody>${s1.map((ev) => `<tr>
+        <td class="mono" data-label="System-1 Hook">${esc(ev.hook || "—")}</td>
+        <td data-label="Outcome"><span class="badge ${outcomeClass(ev.outcome)}">${esc(ev.outcome || "—")}</span></td>
+        <td class="mono" data-label="Signal">${esc(formatSignal(ev))}</td>
+        <td class="num" data-label="Prompt Tok">${ev.prompt_tokens != null ? fmtNum(ev.prompt_tokens) : "—"}</td>
+        <td class="num" data-label="Latency">${ev.ms != null ? fmtMs(ev.ms) : "—"}</td>
+      </tr>`).join("")}</tbody>
+    </table>` : ""}
+    ${s2.length ? `<div style="font-size:12px;color:var(--subtext);margin-top:6px">System-2 generative checks run: <span class="mono" style="color:var(--blue)">${esc(s2.join(", "))}</span></div>` : ""}`;
 }
 
 function callsPreview(r) {
@@ -714,13 +812,21 @@ function updateSelect(id, values, label) {
 function renderKPIs(s) {
   const totalTok = s.tokens.main_completion + s.tokens.hidden_retry + s.tokens.classifier_completion;
   const hiddenPct = totalTok ? ((s.tokens.hidden_retry / totalTok) * 100).toFixed(1) + "%" : "0%";
+  const tiers = s.tiers || { local: 0, s1: 0, s1_to_s2: 0, s2: 0, s1_fast_pass_rate: null };
+  const s1Gated = (tiers.s1 || 0) + (tiers.s1_to_s2 || 0);
+  const tierVal = tiers.s1_fast_pass_rate != null ? fmtPct(tiers.s1_fast_pass_rate) : (tiers.local ? "100.0%" : (tiers.s2 ? "0.0%" : "—"));
+  const tierParts = [];
+  if (tiers.local) tierParts.push(`${fmtNum(tiers.local)} Local`);
+  tierParts.push(`${fmtNum(tiers.s1)} S1`, `${fmtNum(tiers.s1_to_s2)} S1→S2`, `${fmtNum(tiers.s2)} S2`);
+  const tierSub = (s1Gated || tiers.s2 || tiers.local) ? tierParts.join(" · ") : "No tier-tracked checks yet";
   const cards = [
     { label: "Checked Steps", val: fmtNum(s.checked_steps), sub: `${fmtNum(s.total_requests)} total · ${fmtNum(s.errors)} errors`, color: "var(--blue)" },
-    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} answer holds`, color: "var(--red)" },
-    { label: "Model Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} overruled of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
+    { label: "System-1 Fast-Pass", val: tierVal, sub: tierSub, color: "var(--teal)" },
+    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} held`, color: "var(--red)" },
+    { label: "Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
     { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p90 ${fmtMs(s.check_ms.p90)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
-    { label: "Current cache entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit rate ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} non-empty`, color: "var(--green)" },
-    { label: "Tokens (Main / Hidden / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hidden retry ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
+    { label: "Cache Entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} active`, color: "var(--green)" },
+    { label: "Tokens (Main / Hid / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hid ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
   ];
   document.getElementById("kpi-grid").innerHTML = cards.map((c) => `
     <div class="card">
@@ -754,9 +860,24 @@ function hideChartTip() {
 }
 function countBucketAt(evt) {
   if (!countChartLayout) return null;
-  const rect = document.getElementById("chart-counts").getBoundingClientRect();
-  if (!rect.width) return null;
-  const x = ((evt.clientX - rect.left) / rect.width) * 600;
+  const hit = evt.target && evt.target.closest ? evt.target.closest(".bar-hit[data-bucket]") : null;
+  if (hit) {
+    const idx = Number(hit.dataset.bucket);
+    if (Number.isInteger(idx) && idx >= 0 && idx < countChartLayout.series.length) {
+      return countChartLayout.series[idx];
+    }
+  }
+  const svg = document.getElementById("chart-counts");
+  const ctm = svg.getScreenCTM ? svg.getScreenCTM() : null;
+  let x;
+  if (ctm && typeof DOMPoint === "function") {
+    const pt = new DOMPoint(evt.clientX, evt.clientY).matrixTransform(ctm.inverse());
+    x = pt.x;
+  } else {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return null;
+    x = ((evt.clientX - rect.left) / rect.width) * 600;
+  }
   const idx = Math.floor((x - countChartLayout.padLeft) / countChartLayout.bw);
   if (idx < 0 || idx >= countChartLayout.series.length) return null;
   return countChartLayout.series[idx];
@@ -1054,7 +1175,7 @@ async function loadSessionsAndTraces() {
   const search = document.getElementById("sess-search").value.trim();
   const [sessRes, traceRes] = await Promise.all([
     fetch(api(`/api/sessions?${qs({ search, limit: state.session_limit, offset: state.session_offset })}`)),
-    fetch(api(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, source_id: state.source_id, skill: document.getElementById("trace-skill").value.trim(), limit: state.trace_limit, offset: state.trace_offset })}`)),
+    fetch(api(`/api/traces?${qs({ session_id: state.session_id, only_refused: state.only_refused ? 1 : "", rule: state.rule_query, source_id: state.source_id, skill: document.getElementById("trace-skill").value.trim(), tier: state.tier_filter, limit: state.trace_limit, offset: state.trace_offset })}`)),
   ]);
   const sessData = await sessRes.json();
   const traceData = await traceRes.json();
@@ -1127,6 +1248,7 @@ async function loadSessionsAndTraces() {
       <div class="step-card ${cls}">
         <div class="step-head">
           ${badgeFor(t)}
+          ${tierBadge(t, true)}
           <strong>Step ${t.step_num}</strong>
           ${renderSkillList(ruleSkills(t), true)}
           <span class="mono" style="color:var(--blue)">${esc(t.model)}</span>
@@ -1330,9 +1452,10 @@ async function openTrace(id) {
   const t = await res.json();
   document.getElementById("drawer-title").textContent = `Trace #${t.id} — Step ${t.step_num}`;
   document.getElementById("drawer-body").innerHTML = `
-    <div style="margin-bottom:10px">${badgeFor(t)} <span class="mono" style="margin-left:8px;color:var(--subtext)">${esc(fmtDateTime(t.created_at))}</span></div>
+    <div style="margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px">${badgeFor(t)} ${tierBadge(t)} <span class="mono" style="color:var(--subtext)">${esc(fmtDateTime(t.created_at))}</span></div>
     <div class="kv">
       <div><div class="k">Model</div><div class="v mono">${esc(t.model)}</div></div>
+      <div><div class="k">Check Tier</div><div class="v">${tierBadge(t)}</div></div>
       <div><div class="k">Route / API</div><div class="v">${esc(t.route)} · ${esc(t.api)}${t.stream ? " SSE" : ""}${t.finish_reason ? ` · ${esc(t.finish_reason)}` : ""}</div></div>
       <div><div class="k">Check / Total</div><div class="v">${fmtMs(t.check_ms)} / ${fmtMs(t.total_ms)}</div></div>
       <div><div class="k">Classifier</div><div class="v">${t.classifier_calls} calls · ${fmtNum(t.classifier_prompt_tokens + t.classifier_completion_tokens)} tok</div></div>
@@ -1343,6 +1466,7 @@ async function openTrace(id) {
     ${callSection("Proposed Calls", t.calls)}
     ${t.answer_preview ? `<h4>Held Answer</h4><div class="codebox">${esc(t.answer_preview)}</div>` : ""}
     ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
+    ${renderTierBreakdown(t)}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
       <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
       <tbody>${t.classifier_sources.map(u => `<tr><td data-label="Source">${renderSource(u)}</td><td class="num" data-label="Calls">${fmtNum(u.calls)}</td>
@@ -1358,7 +1482,8 @@ async function openTrace(id) {
 
 function renderLiveTable() {
   const onlyRef = document.getElementById("live-refused-only").checked;
-  const rows = state.liveEvents.filter((e) => !onlyRef || e.broken_count > 0);
+  const tierVal = document.getElementById("live-tier").value;
+  const rows = state.liveEvents.filter((e) => (!onlyRef || e.broken_count > 0) && (!tierVal || e.check_tier === tierVal));
   const pageSize = state.live_page_size;
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   if (state.live_page >= pages) state.live_page = pages - 1;
@@ -1367,7 +1492,7 @@ function renderLiveTable() {
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="11" class="empty">Waiting for live checks…</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="12" class="empty">Waiting for live checks…</td></tr>`;
     renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
@@ -1375,6 +1500,7 @@ function renderLiveTable() {
     <tr class="clickable" onclick="openTrace(${r.id})">
       <td class="mono" data-label="Time">${fmtTime(r.created_at)}</td>
       <td data-label="Status">${badgeFor(r)}</td>
+      <td data-label="Tier">${tierBadge(r)}</td>
       <td data-label="Client">${esc(r.client || "—")}</td>
       <td class="mono" data-label="Model">${esc(r.model)}</td>
       <td class="trunc" data-label="Session" title="${esc(r.session_label)}">${esc(r.session_label)}</td>
@@ -1508,6 +1634,15 @@ document.getElementById("live-refused-only").addEventListener("change", () => {
   state.live_page = 0;
   renderLiveTable();
 });
+document.getElementById("live-tier").addEventListener("change", () => {
+  state.live_page = 0;
+  renderLiveTable();
+});
+document.getElementById("trace-tier").addEventListener("change", (e) => {
+  state.tier_filter = e.target.value;
+  state.trace_offset = 0;
+  if (state.tab === "sessions") loadSessionsAndTraces();
+});
 document.getElementById("live-page-size").addEventListener("change", (e) => {
   state.live_page_size = Number(e.target.value) || 50;
   state.live_page = 0;
@@ -1607,6 +1742,7 @@ document.getElementById("export-traces").addEventListener("click", () => {
     rule: state.rule_query,
     source_id: state.source_id,
     skill: document.getElementById("trace-skill").value.trim(),
+    tier: state.tier_filter,
   });
 });
 document.getElementById("btn-cache-export").addEventListener("click", () => {

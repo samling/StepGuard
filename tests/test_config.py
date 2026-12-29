@@ -100,10 +100,17 @@ routes:
             self.assertFalse(eff_lite.step_check)
             self.assertEqual(eff_lite.workflow_checks, "off")
 
-            # "self" resolves classifier_model to requested model and merges params
+            # "self" resolves classifier_model to requested model and merges params,
+            # automatically deferring read_ahead and using 1 orders pass on same upstream.
             eff_custom = cfg.effective(spark, "custom-model")
             self.assertEqual(eff_custom.classifier_model, "custom-model")
             self.assertEqual(eff_custom.classifier_params, {"temperature": 0, "max_tokens": 256})
+            self.assertEqual(eff_custom.read_ahead, "auto")
+            self.assertFalse(eff_custom.eager_read_ahead)
+            self.assertEqual(eff_custom.orders_passes, 1)
+            # Dedicated classifier model keeps eager read_ahead and 2 orders passes.
+            self.assertTrue(eff_main.eager_read_ahead)
+            self.assertEqual(eff_main.orders_passes, 2)
 
             # Remote fallback env default
             remote = cfg.resolve_route("remote")
@@ -159,6 +166,84 @@ routes:
             safe = cfg.sanitized_dict()
             self.assertIn("cache_line_sources", safe["defaults"])
             self.assertIn("cache_unused_days", safe["storage"])
+            self.assertEqual(safe["defaults"]["read_ahead"], "auto")
+            self.assertEqual(safe["defaults"]["orders_passes"], "auto")
+        finally:
+            os.unlink(cfg_path)
+
+    def test_read_ahead_and_orders_passes_overrides(self):
+        yaml_text = """
+defaults:
+  read_ahead: deferred
+  orders_passes: 1
+routes:
+  same:
+    upstream_base: "http://127.0.0.1:8000/v1"
+    classifier_model: "self"
+    models:
+      eager-self:
+        read_ahead: eager
+        orders_passes: 2
+  split:
+    upstream_base: "http://127.0.0.1:8000/v1"
+    classifier_base: "http://127.0.0.1:8001/v1"
+    classifier_model: "self"
+    read_ahead: auto
+    orders_passes: auto
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+            tf.write(yaml_text)
+            cfg_path = tf.name
+        try:
+            cfg = load_config(cfg_path)
+            same = cfg.resolve_route("same")
+            split = cfg.resolve_route("split")
+            assert same is not None and split is not None
+            self.assertFalse(cfg.effective(same, "m1").eager_read_ahead)
+            self.assertEqual(cfg.effective(same, "m1").orders_passes, 1)
+            self.assertTrue(cfg.effective(same, "eager-self").eager_read_ahead)
+            self.assertEqual(cfg.effective(same, "eager-self").orders_passes, 2)
+            # Same model name on a separate classifier_base server is not GPU-contended -> eager & 2 passes.
+            self.assertTrue(cfg.effective(split, "m1").eager_read_ahead)
+            self.assertEqual(cfg.effective(split, "m1").orders_passes, 2)
+        finally:
+            os.unlink(cfg_path)
+
+    def test_system_one_config_and_secret_redaction(self):
+        yaml_text = """
+system_one:
+  url: "http://127.0.0.1:8005"
+  model: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+  api_key: "super-secret-s1"
+  timeout_s: 2.5
+  audit_pass_max_prob: 0.12
+  choice_min_prob: 0.8
+  gate_answers: false
+defaults:
+  system_one: true
+routes:
+  main:
+    upstream_base: "http://127.0.0.1:8000/v1"
+    models:
+      no-s1:
+        system_one: false
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
+            tf.write(yaml_text)
+            cfg_path = tf.name
+        try:
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.system_one.url, "http://127.0.0.1:8005")
+            self.assertEqual(cfg.system_one.audit_pass_max_prob, 0.12)
+            self.assertEqual(cfg.system_one.choice_min_prob, 0.8)
+            self.assertFalse(cfg.system_one.gate_answers)
+            route = cfg.resolve_route("main")
+            assert route is not None
+            self.assertTrue(cfg.effective(route, "m1").system_one)
+            self.assertFalse(cfg.effective(route, "no-s1").system_one)
+            safe = cfg.sanitized_dict()
+            self.assertTrue(safe["system_one"]["enabled"])
+            self.assertNotIn("super-secret-s1", str(safe))
         finally:
             os.unlink(cfg_path)
 

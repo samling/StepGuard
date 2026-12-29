@@ -29,6 +29,22 @@ reranker:
   skill_min_score: 0.0
   rule_min_score: 0.0
 
+# Optional System-1 decision gate/router (e.g. NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 via /v1/systemone).
+# Fast-passes clean steps, orders, answers, skill routing, and TIME checks in one forward pass,
+# escalating to the generative classifier on violations or uncertainty (disabled when url is empty).
+system_one:
+  url: "${SYSTEM_ONE_URL:-}"
+  model: "${SYSTEM_ONE_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4}"
+  api_key: "${SYSTEM_ONE_API_KEY:-}"
+  timeout_s: 3.0
+  audit_pass_max_prob: 0.15
+  choice_min_prob: 0.75
+  gate_audit: true
+  gate_orders: true
+  gate_answers: true
+  route_skills: true
+  classify_time: true
+
 defaults:
   step_check: true
   workflow_enabled: false
@@ -41,6 +57,10 @@ defaults:
   router_timeout_s: 8.0
   keepalive_s: 15.0
   record_passthrough: false
+  # auto defers read-ahead when classifier_model is "self" on the same upstream server (avoids GPU contention during reasoning).
+  read_ahead: "auto"            # auto | eager | deferred
+  # auto uses 1 pass for ORDERS on a same-server self classifier and 2 passes on a dedicated classifier.
+  orders_passes: "auto"         # auto | 1 | 2
   # Per-source line classification cache switches. Default is all true.
   cache_line_sources:
     system: true

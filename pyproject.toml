@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stepguard"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Standalone instruction-adherence proxy, SQLite WAL trace store, and Web UI for OpenAI-compatible LLMs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,3 +24,6 @@ include = ["stepguard*"]
 
 [tool.setuptools.package-data]
 stepguard = ["ui/*.html", "ui/*.svg", "ui/*.ico"]
+
+[tool.setuptools.dynamic]
+version = {attr = "stepguard.__version__"}
