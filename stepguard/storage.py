@@ -1056,6 +1056,17 @@ class Storage:
         self._publish(event)
         return trace_id
 
+    def record_shadow(self, trace_id: int, details: dict):
+        """Attach the background verdict only to the original retained trace."""
+        with self._lock:
+            if self._conn is not None:
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE traces SET tier_details_json=json_set(tier_details_json, '$.shadow', json(?)) "
+                        "WHERE id=?",
+                        (json.dumps(details), trace_id),
+                    )
+
     def prune(self):
         cutoff = time.time() - self.trace_retention_days * 86400
         with self._lock:
@@ -1461,7 +1472,9 @@ class Storage:
                 SELECT created_at, kind, broken_count, overruled, check_ms, total_ms,
                        classifier_calls, classifier_prompt_tokens, classifier_completion_tokens,
                        classifier_cached_tokens, main_prompt_tokens, main_completion_tokens,
-                       hidden_retry_tokens, known_hits, known_misses, error, check_tier
+                       hidden_retry_tokens, known_hits, known_misses, error, check_tier,
+                       CASE WHEN tier_details_json LIKE '%"shadow"%'
+                            THEN json_extract(tier_details_json, '$.shadow.outcome') END
                 FROM traces
                 WHERE {where}
                 ORDER BY created_at ASC
@@ -1492,6 +1505,8 @@ class Storage:
         s1_to_s2 = tier_counts.get("s1_to_s2", 0)
         s2_only = tier_counts.get("s2", 0)
         s1_gated = s1_only + s1_to_s2
+        fast = sum(1 for r in checked if r[16] == "s1" and not (r[2] or r[6] or r[15]))
+        shadow = Counter(r[17] for r in checked if r[17])
 
         # Build ~24 time buckets across window
         buckets = []
@@ -1532,6 +1547,7 @@ class Storage:
             "check_ms": {
                 "p50": _percentile(check_dts, 0.5),
                 "p90": _percentile(check_dts, 0.9),
+                "p95": _percentile(check_dts, 0.95),
                 "max": check_dts[-1] if check_dts else 0,
                 "avg": round(sum(check_dts) / len(check_dts)) if check_dts else 0,
             },
@@ -1555,7 +1571,12 @@ class Storage:
                 "s1": s1_only,
                 "s1_to_s2": s1_to_s2,
                 "s2": s2_only,
-                "s1_fast_pass_rate": round(s1_only / s1_gated, 4) if s1_gated else None,
+                "s1_only_rate": round(s1_only / s1_gated, 4) if s1_gated else None,
+                "s1_fast_passes": fast,
+                "s1_fast_pass_rate": round(fast / s1_gated, 4) if s1_gated else None,
+            },
+            "shadow": {
+                "clear": shadow["clear"], "flagged": shadow["flagged"], "errors": shadow["error"],
             },
             "series": buckets,
             "facets": facets,
@@ -1584,6 +1605,7 @@ class Storage:
             "# TYPE stepguard_check_latency_ms gauge",
             f'stepguard_check_latency_ms{{quantile="0.5"}} {s["check_ms"]["p50"]}',
             f'stepguard_check_latency_ms{{quantile="0.9"}} {s["check_ms"]["p90"]}',
+            f'stepguard_check_latency_ms{{quantile="0.95"}} {s["check_ms"]["p95"]}',
             f'stepguard_check_latency_ms{{quantile="1.0"}} {s["check_ms"]["max"]}',
             "# HELP stepguard_tokens_total Cumulative tokens by category.",
             "# TYPE stepguard_tokens_total counter",

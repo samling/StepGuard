@@ -3,8 +3,10 @@
 import asyncio
 import json
 import logging
+import random
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 
 from starlette.applications import Starlette
@@ -154,6 +156,7 @@ class StepGuardProxy:
         self.config = config
         self.storage = storage
         self.upstream = upstream
+        self.shadow_tasks: set[asyncio.Task] = set()
 
         async def _fallback_match(_user_message, _skills, _tools, model=None):
             return '{"skills": [], "tools": []}'
@@ -166,6 +169,38 @@ class StepGuardProxy:
             is_tool_error,
             logger,
         )
+
+    def _sample_shadow(self, trace_id, eff, approved):
+        # Drop samples while busy. Never queue long prompts behind inference traffic.
+        if not approved or not trace_id or self.shadow_tasks:
+            return
+        if random.random() >= self.config.system_one.shadow_audit_rate:
+            return
+        task = asyncio.create_task(self._shadow_audit(trace_id, eff, *approved))
+        self.shadow_tasks.add(task)
+        task.add_done_callback(self.shadow_tasks.discard)
+
+    async def _shadow_audit(self, trace_id, eff, body, rule_count):
+        """Independent raw AUDIT comparison. Never call StepCheck or update its decision caches."""
+        usage = UsageAcc()
+        start = time.monotonic()
+        try:
+            result = await self.upstream.classify(eff, step_check.AUDIT, body, usage_acc=usage)
+            verdicts = json.loads(result)["verdicts"]
+            if not isinstance(verdicts, list) or any(
+                not isinstance(v, dict) or type(v.get("ok")) is not bool
+                or type(v.get("id")) is not int or not 1 <= v["id"] <= rule_count for v in verdicts
+            ):
+                raise ValueError("Invalid audit verdicts")
+            flagged = any(not v["ok"] for v in verdicts)
+            details = {"outcome": "flagged" if flagged else "clear"}
+        except Exception as exc:
+            details = {"outcome": "error", "error": type(exc).__name__}
+        details.update(ms=round((time.monotonic() - start) * 1000), **asdict(usage))
+        try:
+            await asyncio.to_thread(self.storage.record_shadow, trace_id, details)
+        except Exception as exc:
+            logger.warning("shadow=write_failed cause=%s", type(exc).__name__)
 
     async def handle_inference(self, request: Request, *, responses: bool) -> Response:
         t0 = time.monotonic()
@@ -329,7 +364,7 @@ class StepGuardProxy:
                 for idx, rec in enumerate(records):
                     is_last = idx == len(records) - 1
                     is_ans = rec.get("answer") is not None
-                    self.storage.record_trace(
+                    trace_id = self.storage.record_trace(
                         {
                             "created_at": rec.get("at") or time.time(),
                             "session_id": rec.get("session_id") or _session_info(data, responses)[0],
@@ -365,6 +400,9 @@ class StepGuardProxy:
                             "error": rec.get("error") or (error_override if is_last else None),
                         }
                     )
+                    if (self.config.system_one.shadow_audit_rate and rec.get("calls")
+                            and not (rec.get("lines") or rec.get("error") or error_override)):
+                        self._sample_shadow(trace_id, eff, checker.approved_audit)
             elif error_override or self.config.defaults.record_answers or self.config.defaults.record_passthrough:
                 sid, slabel = _session_info(data, responses)
                 self.storage.record_trace(
@@ -651,7 +689,18 @@ def create_proxy_app(config: AppConfig, storage: Storage, upstream: UpstreamClie
     async def responses_ep(request: Request):
         return await proxy.handle_inference(request, responses=True)
 
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            tasks = tuple(proxy.shadow_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     return Starlette(
+        lifespan=lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
             Route("/v1/models", proxy.handle_models, methods=["GET"]),

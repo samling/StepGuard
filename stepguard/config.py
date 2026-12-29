@@ -135,6 +135,11 @@ class SystemOneConfig:
     gate_answers: bool = True
     route_skills: bool = True
     classify_time: bool = True
+    shadow_audit_rate: float = 0.0
+
+    def __post_init__(self):
+        if not 0 <= self.shadow_audit_rate <= 1:
+            raise ValueError("system_one.shadow_audit_rate must be between 0 and 1")
 
 
 @dataclass
@@ -338,6 +343,7 @@ class AppConfig:
                 "gate_answers": self.system_one.gate_answers,
                 "route_skills": self.system_one.route_skills,
                 "classify_time": self.system_one.classify_time,
+                "shadow_audit_rate": self.system_one.shadow_audit_rate,
             },
             "routes": {
                 name: {
@@ -413,6 +419,7 @@ def load_config(path: str | None = None) -> AppConfig:
         gate_answers=bool(s1.get("gate_answers", True)),
         route_skills=bool(s1.get("route_skills", True)),
         classify_time=bool(s1.get("classify_time", True)),
+        shadow_audit_rate=float(s1.get("shadow_audit_rate", 0)),
     )
     defaults = DefaultsConfig(
         step_check=bool(df.get("step_check", True)),

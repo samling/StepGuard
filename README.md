@@ -36,7 +36,7 @@ StepGuard reads only the instructions, tool list, working directory, and action 
 
 ```mermaid
 flowchart TD
-    R["Incoming request (instructions, tools, CWD, history)"] --> F["1. Lossless pre-filters"]
+    R["Incoming request (instructions, tools, CWD, history)"] --> F["1. Instruction pre-filters"]
     F -->|"No count, tool, or order cues"| SKIP["Skip line (0 LLM calls, 0 cache rows)"]
     F -->|"Candidate line"| K["2. Canonical v4 cache"]
     K -->|"Hit"| READY["Rule metadata ready"]
@@ -126,6 +126,7 @@ system_one:
   gate_answers: true
   route_skills: true
   classify_time: true
+  shadow_audit_rate: 0.0
 ```
 
 You can also disable System-1 on a specific route or model with `system_one: false`.
@@ -198,7 +199,7 @@ The agent always sees one response ID. Reasoning from both attempts can appear i
 | **Ordinary answer text** | Streams live unless a loaded skill may require an unread file first. |
 | **Answer with unread prerequisite** | Holds text until stream end or `hold_max_chars` (default `6000`), then checks whether the file is due. |
 | **Replacement tool call** | Forwards the replacement without a second tool check. |
-| **Repeated refused call** | Records an override for the offending call only, not for innocent sibling calls in the same batch. |
+| **Repeated refused call** | Records an override when the retry repeats an identified offender with the same tool and JSON arguments. Object key order and call IDs can change. |
 
 During a pause, StepGuard sends `: keepalive` comments so clients do not time out. Chat Completions ends with `data: [DONE]`. The Responses API uses named events such as `response.completed`.
 
@@ -221,9 +222,11 @@ Instead of hashing the entire tool list, each line hashes only the core file and
 | **Editing one rule line in `SKILL.md`** | **Unchanged lines hit.** Only the edited line misses. | **Miss** (re-scans required files once) |
 | **Adding/removing a core file/shell tool (e.g. `grep`)** | **Miss** (core tool projection changes) | **Hit** |
 
-### 2. Lossless pre-filters
+Concurrent requests on one proxy worker share in-flight classifications for identical cacheable lines. Each classifier batch writes its results and source links in one SQLite transaction. When System-1 is enabled, `wanted` and `intervals` use a separate cache scope for that verifier model. The first request can incur extra misses. An unavailable verifier leaves nonempty extractions usable for that request and eligible for verification on the next request.
 
-Before calling the classifier, deterministic filters skip lines that cannot match a prompt:
+### 2. Instruction pre-filters
+
+Before calling the classifier, deterministic filters select lines by the cues below. Unusual phrasing can escape these filters.
 
 - **`intervals`** skips lines without both a number and a cadence cue.
 - **`wanted`** skips sessions without a shell tool and lines without tool or shell cues.
@@ -338,6 +341,16 @@ StepGuard formats decoded tool arguments with original line breaks and saves up 
 | **REFUSED** | StepGuard asked the model to replace a proposed step. |
 | **ANSWER HELD** | StepGuard held an answer because a required file stayed unread. |
 | **OVERRULED** | The model repeated the refused tool call on its retry. |
+
+### Measuring the gate
+
+The dashboard reports **System-1 Fast-Pass** as the share of gated traces that stayed in System-1, recorded zero generative classifier calls, and had no refusal or error. The summary API exposes this as `tiers.s1_fast_pass_rate`. The previous measure remains available as `tiers.s1_only_rate`, which includes rule ingestion and local refusals. Latency percentiles use positive recorded check durations.
+
+For long sessions the combined gate keeps the latest 15 actions, older failures and denials, and earlier actions by tools involved in the open order checks. Generative order checks still receive the full action log.
+
+Set `system_one.shadow_audit_rate` to a fraction such as `0.01` to sample approved tool steps for a second opinion. The default is zero. This sends the audit prompt to the configured generative classifier and consumes extra tokens. A worker runs one background audit at a time and skips samples while busy. It never retries the model or changes the returned action. A restart can cancel an unfinished sample.
+
+After the background task finishes, refresh the trace to see `tier_details.shadow` with the raw verdict outcome, latency and separate usage. The summary groups results under `shadow`. A flagged result indicates disagreement with the raw generative audit. Review the original call before treating it as a missed violation.
 
 ### Source attribution and Cache Inspector
 
@@ -518,3 +531,19 @@ Run the unit and end-to-end test suite from the repository root:
 ```bash
 .venv/bin/python -B -m unittest discover -s tests -q
 ```
+
+## Offline evaluation
+
+Run a reproducible synthetic workload with in-memory SQLite and mocked model calls. It measures local processing, transaction counts and concurrent classification reuse.
+
+```bash
+.venv/bin/python -B -m benchmarks.replay --repeats 20
+```
+
+To analyze a trace export, save the JSON from `/api/export/traces.json` privately and pass its path to the same command. The report groups check latency by route, tool set, System-1 input size and cache status. Exports contain sensitive session data. Keep them outside the repository.
+
+```bash
+.venv/bin/python -B -m benchmarks.replay --traces /private/traces.json --labels /private/labels.json
+```
+
+The optional labels file maps trace IDs to manual audit judgments, for example `{"123": true, "124": false}`. Use `true` when the original proposal violated an audited instruction. Review both approved and escalated steps. Omit uncertain cases. The report compares candidate thresholds against the recorded violation and shell probabilities, using the larger score. It excludes errors and unscored traces. Scores are rounded in telemetry. The sweep leaves the configured threshold unchanged.

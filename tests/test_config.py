@@ -218,6 +218,7 @@ system_one:
   timeout_s: 2.5
   audit_pass_max_prob: 0.12
   choice_min_prob: 0.8
+  shadow_audit_rate: 0.02
   gate_answers: false
 defaults:
   system_one: true
@@ -243,6 +244,7 @@ routes:
             self.assertFalse(cfg.effective(route, "no-s1").system_one)
             safe = cfg.sanitized_dict()
             self.assertTrue(safe["system_one"]["enabled"])
+            self.assertEqual(safe["system_one"]["shadow_audit_rate"], 0.02)
             self.assertNotIn("super-secret-s1", str(safe))
         finally:
             os.unlink(cfg_path)

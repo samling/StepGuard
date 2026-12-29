@@ -832,6 +832,7 @@ class StepCheck:
         self._s2_hooks = []
         self._local_pass = False
         self._ctx_ready = False
+        self.approved_audit = None
 
     def _ensure_s1_event(self, before_len: int, hook: str, outcome: str):
         if len(self._s1_events) == before_len:
@@ -1832,6 +1833,7 @@ class StepCheck:
 
     async def broken(self, step):
         """Return the instruction lines this step breaks, at most three."""
+        self.approved_audit = None
         s1_enabled = self.use_system_one and system_one.enabled()
         if not self.ahead:
             self.read_ahead()
@@ -1898,6 +1900,7 @@ class StepCheck:
                 elif system_one.SYSTEM_ONE_GATE_AUDIT:
                     self._ensure_s1_event(n0, "audit_gate", "error")
             if passed is True:
+                self.approved_audit = (audit, len(audit_rules))
                 return {"how": [], "shell": [], "allowed": [], "verdicts": []}
             self._s2_hooks.append("audit")
             return await self.ask(AUDIT, audit)
