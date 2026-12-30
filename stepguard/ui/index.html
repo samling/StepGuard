@@ -114,6 +114,13 @@
     text-transform: uppercase; letter-spacing: 0.03em; padding: 8px 10px;
     border-bottom: 1px solid var(--border); white-space: nowrap;
   }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--text); }
+  th.sortable::after { content: " ↕"; opacity: 0.35; font-size: 10px; }
+  th.sortable.sort-asc { color: var(--blue); }
+  th.sortable.sort-asc::after { content: " ▲"; opacity: 1; }
+  th.sortable.sort-desc { color: var(--blue); }
+  th.sortable.sort-desc::after { content: " ▼"; opacity: 1; }
   td { padding: 8px 10px; border-bottom: 1px solid rgba(49,50,68,0.6); vertical-align: top; }
   tbody tr.clickable { cursor: pointer; }
   tbody tr.clickable:hover { background: rgba(137,180,250,0.06); }
@@ -425,10 +432,21 @@
       </div>
       <div style="overflow-x:auto">
         <table>
-          <thead>
+          <thead id="live-thead">
             <tr>
-              <th>Time</th><th>Status</th><th>Tier</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
-              <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Total</th><th class="num">Hidden tok</th>
+              <th class="sortable sort-desc" data-sort-table="live" data-sort-key="created_at" data-sort-dir="desc">Time</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="status" data-sort-dir="asc">Status</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="tier" data-sort-dir="asc">Tier</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="client" data-sort-dir="asc">Client</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="model" data-sort-dir="asc">Model</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="session" data-sort-dir="asc">Session</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="skill" data-sort-dir="asc">Skill</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="step" data-sort-dir="desc">Step</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="calls" data-sort-dir="asc">Calls / Answer</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="rule_source" data-sort-dir="asc">Rule source</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="check_ms" data-sort-dir="desc">Check</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="total_ms" data-sort-dir="desc">Total</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="hidden" data-sort-dir="desc">Hidden tok</th>
             </tr>
           </thead>
           <tbody id="live-tbody"><tr><td colspan="13" class="empty">Waiting for live checks…</td></tr></tbody>
@@ -570,6 +588,8 @@ const state = {
   tier_filter: "",
   only_refused: false,
   liveEvents: [],
+  topRules: { rules: [], bySkill: false },
+  cacheEntries: [],
   liveClearedAt: 0,
   live_page: 0,
   live_page_size: 50,
@@ -580,6 +600,85 @@ const state = {
   auto_refresh: true,
   sseConnected: null,
 };
+
+const sortState = {
+  live: { key: "created_at", dir: "desc" },
+  rules: { key: "fires", dir: "desc" },
+  cache: { key: "hits", dir: "desc" },
+};
+
+function toggleSort(table, key, defaultDir = "asc") {
+  const cur = sortState[table];
+  if (!cur) return;
+  if (cur.key === key) {
+    cur.dir = cur.dir === "asc" ? "desc" : "asc";
+  } else {
+    cur.key = key;
+    cur.dir = defaultDir;
+  }
+}
+
+function sortItems(items, spec, getters) {
+  const get = getters[spec.key];
+  if (!get) return items;
+  const mul = spec.dir === "asc" ? 1 : -1;
+  return [...items].sort((a, b) => {
+    const av = get(a), bv = get(b);
+    const aEmpty = av == null || av === "";
+    const bEmpty = bv == null || bv === "";
+    if (aEmpty && bEmpty) return 0;
+    if (aEmpty) return 1;
+    if (bEmpty) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * mul;
+    return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * mul;
+  });
+}
+
+function sortHeader(table, key, label, { num = false, dir = "asc", title = "" } = {}) {
+  const cur = sortState[table];
+  const cls = ["sortable", num ? "num" : "", cur.key === key ? (cur.dir === "asc" ? "sort-asc" : "sort-desc") : ""].filter(Boolean).join(" ");
+  const aria = cur.key === key ? (cur.dir === "asc" ? "ascending" : "descending") : "none";
+  return `<th class="${cls}" data-sort-table="${table}" data-sort-key="${key}" data-sort-dir="${dir}" aria-sort="${aria}"${title ? ` title="${esc(title)}"` : ""}>${label}</th>`;
+}
+
+function sortDomTable(th) {
+  const table = th.closest("table");
+  const tbody = table?.querySelector("tbody");
+  if (!tbody) return;
+  const col = [...th.parentElement.children].indexOf(th);
+  const nextDir = th.classList.contains("sort-asc") ? "desc" : th.classList.contains("sort-desc") ? "asc" : (th.dataset.sortDir || "asc");
+  th.parentElement.querySelectorAll("th.sortable").forEach((el) => {
+    el.classList.remove("sort-asc", "sort-desc");
+    el.setAttribute("aria-sort", "none");
+  });
+  th.classList.add(nextDir === "asc" ? "sort-asc" : "sort-desc");
+  th.setAttribute("aria-sort", nextDir === "asc" ? "ascending" : "descending");
+  const isNum = th.classList.contains("num");
+  const mul = nextDir === "asc" ? 1 : -1;
+  const parseCell = (td) => {
+    if (!td) return "";
+    if (td.dataset.sortVal !== undefined) return td.dataset.sortVal === "" ? "" : (isNum ? Number(td.dataset.sortVal) : td.dataset.sortVal);
+    const txt = td.textContent.trim();
+    if (!txt || txt === "—") return "";
+    if (isNum) {
+      const m = txt.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+      if (m) return Number(m[0]) * (txt.endsWith("s") && !txt.endsWith("ms") ? 1000 : 1);
+    }
+    return txt;
+  };
+  const rows = [...tbody.querySelectorAll("tr")];
+  rows.sort((a, b) => {
+    const av = parseCell(a.children[col]), bv = parseCell(b.children[col]);
+    const aEmpty = av === "" || Number.isNaN(av);
+    const bEmpty = bv === "" || Number.isNaN(bv);
+    if (aEmpty && bEmpty) return 0;
+    if (aEmpty) return 1;
+    if (bEmpty) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * mul;
+    return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * mul;
+  });
+  tbody.replaceChildren(...rows);
+}
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtNum = (n) => Number(n || 0).toLocaleString();
@@ -708,13 +807,13 @@ function renderTierBreakdown(t) {
     ${bypassed.map(ev => `<div>${esc(ev.hook)} skipped System-1 · ${esc(routeBudget(ev))}</div>`).join("")}
     ${details.shadow ? `<div>Shadow audit · ${esc(details.shadow.outcome)} · ${fmtMs(details.shadow.ms)} · ${fmtNum(details.shadow.prompt_tokens)} input tokens</div>` : ""}
     ${s1.length ? `<table>
-      <thead><tr><th>System-1 Hook</th><th>Outcome</th><th>Signal</th><th class="num">Prompt Tok</th><th class="num">Latency</th></tr></thead>
+      <thead><tr><th class="sortable" data-sort-dom="1">System-1 Hook</th><th class="sortable" data-sort-dom="1">Outcome</th><th class="sortable" data-sort-dom="1">Signal</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Prompt Tok</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Latency</th></tr></thead>
       <tbody>${s1.map((ev) => `<tr>
         <td class="mono" data-label="System-1 Hook">${esc(ev.hook || "—")}</td>
         <td data-label="Outcome"><span class="badge ${outcomeClass(ev.outcome)}">${esc(ev.outcome || "—")}</span></td>
         <td class="mono" data-label="Signal">${esc(formatSignal(ev))}</td>
-        <td class="num" data-label="Prompt Tok">${ev.prompt_tokens != null ? fmtNum(ev.prompt_tokens) : "—"}</td>
-        <td class="num" data-label="Latency">${ev.ms != null ? fmtMs(ev.ms) : "—"}</td>
+        <td class="num" data-label="Prompt Tok" data-sort-val="${ev.prompt_tokens ?? ""}">${ev.prompt_tokens != null ? fmtNum(ev.prompt_tokens) : "—"}</td>
+        <td class="num" data-label="Latency" data-sort-val="${ev.ms ?? ""}">${ev.ms != null ? fmtMs(ev.ms) : "—"}</td>
       </tr>`).join("")}</tbody>
     </table>` : ""}
     ${s2.length ? `<div style="font-size:12px;color:var(--subtext);margin-top:6px">System-2 generative checks run: <span class="mono" style="color:var(--blue)">${esc(s2.join(", "))}</span></div>` : ""}`;
@@ -1074,15 +1173,40 @@ function renderRuleHit(t, line) {
   }).join("")}</div>`;
 }
 
+const RULE_SORT_GETTERS = {
+  skill: (r) => r.skill || "",
+  source: (r) => `${r.source_type || ""} ${r.source_path || ""} ${r.version || ""}`.trim(),
+  rule: (r) => r.rule || "",
+  fires: (r) => Number(r.fires || 0),
+  obeyed: (r) => Number(r.obeyed || 0),
+  overruled: (r) => Number(r.overruled || 0),
+  overrule_rate: (r) => Number(r.overrule_rate || 0),
+  avg_check_ms: (r) => Number(r.avg_check_ms || 0),
+  hidden_tokens: (r) => Number(r.hidden_tokens || 0),
+  classifier: (r) => ["legacy", "manual"].includes(r.source_type) ? null : Number(r.source_classifier_tokens || 0),
+};
+
 function renderTopRules(rules, bySkill) {
+  state.topRules = { rules, bySkill };
   const wrap = document.getElementById("rules-wrap");
   if (!rules.length) {
     wrap.innerHTML = `<div class="empty">${bySkill ? "No refusals have a skill in this window. To label an older refusal, open Sessions &amp; Traces and select Assign skill." : "No refusals in this window."}</div>`;
     return;
   }
+  const sorted = sortItems(rules, sortState.rules, RULE_SORT_GETTERS);
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Skill</th>${bySkill ? "" : "<th>Source</th><th>Instruction Line</th>"}<th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num" title="All hidden retry tokens on matching traces">Hidden Tok</th><th class="num" title="Calls and tokens for this source on matching traces. Several rules can share a source.">Classifier</th></tr></thead>
-    <tbody>${rules.map((r) => `
+    <thead><tr>
+      ${sortHeader("rules", "skill", "Skill")}
+      ${bySkill ? "" : `${sortHeader("rules", "source", "Source")}${sortHeader("rules", "rule", "Instruction Line")}`}
+      ${sortHeader("rules", "fires", "Fires", { num: true, dir: "desc" })}
+      ${sortHeader("rules", "obeyed", "Obeyed", { num: true, dir: "desc" })}
+      ${sortHeader("rules", "overruled", "Overruled", { num: true, dir: "desc" })}
+      ${sortHeader("rules", "overrule_rate", "Overrule %", { num: true, dir: "desc" })}
+      ${sortHeader("rules", "avg_check_ms", "Avg Check", { num: true, dir: "desc" })}
+      ${sortHeader("rules", "hidden_tokens", "Hidden Tok", { num: true, dir: "desc", title: "All hidden retry tokens on matching traces" })}
+      ${sortHeader("rules", "classifier", "Classifier", { num: true, dir: "desc", title: "Calls and tokens for this source on matching traces. Several rules can share a source." })}
+    </tr></thead>
+    <tbody>${sorted.map((r) => `
       <tr class="clickable" data-rule="${esc(r.rule)}" data-skill="${esc(r.skill)}">
         <td data-label="Skill">${renderSkillCell(r)}</td>
         ${bySkill ? "" : `
@@ -1099,7 +1223,7 @@ function renderTopRules(rules, bySkill) {
     </tbody></table></div>`;
   wrap.querySelectorAll("tr[data-rule]").forEach((tr, i) => {
     tr.addEventListener("click", () => {
-      const source = rules[i];
+      const source = sorted[i];
       state.source_id = source.source_id || "";
       const chip = document.getElementById("trace-source");
       chip.hidden = !state.source_id;
@@ -1354,6 +1478,45 @@ function renderCacheControls(filters, data) {
   return traceOnly.get(skill);
 }
 
+const CACHE_SORT_GETTERS = {
+  skill: (e) => (e.skills && e.skills.length ? e.skills.join(", ") : e.skill || ""),
+  source: (e) => `${e.source_type || ""} ${e.source_path || ""} ${e.version || ""}`.trim(),
+  kind: (e) => e.kind || "",
+  preview: (e) => e.preview || e.key || "",
+  value: (e) => JSON.stringify(e.value ?? ""),
+  hits: (e) => Number(e.hits || 0),
+  last_used: (e) => Number(e.last_used || 0),
+};
+
+function renderCacheTable() {
+  const wrap = document.getElementById("cache-table-wrap");
+  const sorted = sortItems(state.cacheEntries, sortState.cache, CACHE_SORT_GETTERS);
+  wrap.innerHTML = `<div style="overflow-x:auto"><table>
+    <thead><tr>
+      ${sortHeader("cache", "skill", "Skill")}
+      ${sortHeader("cache", "source", "Source / Version")}
+      ${sortHeader("cache", "kind", "Kind")}
+      ${sortHeader("cache", "preview", "Instruction Preview")}
+      ${sortHeader("cache", "value", "Cached Classification")}
+      ${sortHeader("cache", "hits", "Hits", { num: true, dir: "desc" })}
+      ${sortHeader("cache", "last_used", "Last used", { dir: "desc" })}
+      <th></th>
+    </tr></thead>
+    <tbody>${sorted.map((e) => `
+      <tr>
+        <td data-label="Skill">${renderSkillCell(e)}</td>
+        <td data-label="Source / Version">${renderSource(e, true, false)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
+        <td data-label="Kind"><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
+        <td class="mono" data-label="Instruction Preview" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
+        <td class="mono" data-label="Cached Classification" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
+        <td class="num" data-label="Hits">${fmtNum(e.hits)}</td>
+        <td data-label="Last used">${fmtDateTime(e.last_used) || "—"}</td>
+        <td class="num" data-label="Action"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
+      </tr>`).join("")}
+    </tbody></table></div>`;
+  wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
+}
+
 async function loadCache() {
   const request = ++cacheRequest;
   const filters = cacheFilters();
@@ -1371,6 +1534,7 @@ async function loadCache() {
   document.getElementById("cache-summary").textContent =
     `${data.entries.length} shown · ${fmtNum(st.size - st.legacy)} current · ${fmtNum(st.legacy)} legacy (inactive) · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} stored · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
+  state.cacheEntries = data.entries || [];
   if (trace && !data.entries.length) {
     const explanation = trace.source_type === "catalog"
       ? "StepGuard asked the model to load this skill. That check uses the catalog description and does not cache the guide."
@@ -1387,21 +1551,7 @@ async function loadCache() {
       " Clear <strong>Non-empty rules only</strong> to include lines where the classifier found no rule." : ""}</div>`;
     return;
   }
-  wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Skill</th><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
-    <tbody>${data.entries.map((e) => `
-      <tr>
-        <td data-label="Skill">${renderSkillCell(e)}</td>
-        <td data-label="Source / Version">${renderSource(e, true, false)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
-        <td data-label="Kind"><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
-        <td class="mono" data-label="Instruction Preview" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
-        <td class="mono" data-label="Cached Classification" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
-        <td class="num" data-label="Hits">${fmtNum(e.hits)}</td>
-        <td data-label="Last used">${fmtDateTime(e.last_used) || "—"}</td>
-        <td class="num" data-label="Action"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
-      </tr>`).join("")}
-    </tbody></table></div>`;
-  wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
+  renderCacheTable();
 }
 
 async function invalidateKey(key) {
@@ -1491,7 +1641,7 @@ async function openTrace(id) {
     ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
     ${renderTierBreakdown(t)}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
-      <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
+      <table><thead><tr><th class="sortable" data-sort-dom="1">Source</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Calls</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Input</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Cached</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Output</th></tr></thead>
       <tbody>${t.classifier_sources.map(u => `<tr><td data-label="Source">${renderSource(u)}</td><td class="num" data-label="Calls">${fmtNum(u.calls)}</td>
         <td class="num" data-label="Input">${fmtNum(u.prompt_tokens)}</td><td class="num" data-label="Cached">${fmtNum(u.cached_tokens)}</td>
         <td class="num" data-label="Output">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
@@ -1503,10 +1653,36 @@ async function openTrace(id) {
   document.getElementById("drawer-bg").classList.add("open");
 }
 
+const LIVE_SORT_GETTERS = {
+  created_at: (r) => Number(r.created_at || 0),
+  status: (r) => r.error ? "error" : r.kind === "passthrough" ? "passthrough" : r.broken_count > 0 ? (r.overruled ? "overruled" : r.kind === "answer" ? "answer_held" : `refused_${r.broken_count}`) : "pass",
+  tier: (r) => r.check_tier || "",
+  client: (r) => r.client || "",
+  model: (r) => r.model || "",
+  session: (r) => r.session_label || "",
+  skill: (r) => ruleSkills(r).join(", "),
+  step: (r) => Number(r.step_num || 0),
+  calls: (r) => r.kind === "answer" ? "ANSWER" : (r.calls || []).map((c) => c[0]).join(", "),
+  rule_source: (r) => (r.broken_lines || []).flatMap((line) => (r.rule_sources?.[line] || []).map((s) => `${s.source_type || ""} ${s.skill || ""} ${s.source_path || ""}`.trim())).join(", "),
+  check_ms: (r) => Number(r.check_ms || 0),
+  total_ms: (r) => Number(r.total_ms || 0),
+  hidden: (r) => Number(r.hidden_retry_tokens || 0),
+};
+
 function renderLiveTable() {
   const onlyRef = document.getElementById("live-refused-only").checked;
   const tierVal = document.getElementById("live-tier").value;
-  const rows = state.liveEvents.filter((e) => (!onlyRef || e.broken_count > 0) && (!tierVal || e.check_tier === tierVal));
+  const filtered = state.liveEvents.filter((e) => (!onlyRef || e.broken_count > 0) && (!tierVal || e.check_tier === tierVal));
+  const rows = sortItems(filtered, sortState.live, LIVE_SORT_GETTERS);
+  const thead = document.getElementById("live-thead");
+  if (thead) {
+    thead.querySelectorAll("th[data-sort-key]").forEach((th) => {
+      const active = th.dataset.sortKey === sortState.live.key;
+      th.classList.toggle("sort-asc", active && sortState.live.dir === "asc");
+      th.classList.toggle("sort-desc", active && sortState.live.dir === "desc");
+      th.setAttribute("aria-sort", active ? (sortState.live.dir === "asc" ? "ascending" : "descending") : "none");
+    });
+  }
   const pageSize = state.live_page_size;
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   if (state.live_page >= pages) state.live_page = pages - 1;
@@ -1615,6 +1791,25 @@ function connectSSE() {
     lbl.textContent = "reconnecting…";
   };
 }
+
+document.addEventListener("click", (event) => {
+  const th = event.target.closest("th[data-sort-table], th[data-sort-dom]");
+  if (!th) return;
+  if (th.dataset.sortDom) {
+    sortDomTable(th);
+    return;
+  }
+  const { sortTable, sortKey, sortDir } = th.dataset;
+  toggleSort(sortTable, sortKey, sortDir || "asc");
+  if (sortTable === "live") {
+    state.live_page = 0;
+    renderLiveTable();
+  } else if (sortTable === "rules") {
+    renderTopRules(state.topRules.rules, state.topRules.bySkill);
+  } else if (sortTable === "cache") {
+    renderCacheTable();
+  }
+});
 
 document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 document.querySelectorAll("#window-pills button").forEach((b) => {
