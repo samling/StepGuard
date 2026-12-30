@@ -170,6 +170,14 @@ _SHELL_TOOLS = frozenset({
     "terminal", "shell_exec", "run_shell", "bash", "shell", "shell_command", "run_command", "exec_command", "execute_bash", "run_shell_command",
 })
 _COMMAND_CUE = re.compile(r"`[^`]+`|\b(?:run|execute|command|shell|script|terminal)\b", re.IGNORECASE)
+_STRICT_COMMAND_CUE = re.compile(r"\b(?:run|execute|command|commands|shell|script|terminal)\b", re.IGNORECASE)
+_CMD_BACKTICK_CUE = re.compile(r"`[^`\n]+(?:\s+[^`\n]+|--?[a-zA-Z])[^`\n]*`")
+_SHELL_DIRECTIVE_CUE = re.compile(
+    r"(?:^\s*(?:[-*•\d.)]+\s+)?(?:run|execute)\b|"
+    r"\b(?:always|never|must|should|do\s+not|don't|avoid|only|prefer|instead|require|required|"
+    r"forbidden|pass|use|using|invoke|give|set|include|exclude|omit|keep|before|after|every)\b)",
+    re.IGNORECASE,
+)
 _AUDIT_CUE = re.compile(
     r"\b(?:always|never|must|should|do not|don't|avoid|only|prefer|instead|require|required|allowed?|forbidden|unless|except|"
     r"before|after|every|use|using|run|read|write|edit|delete|search|create|check|verify|ask|keep|include|exclude|omit|"
@@ -236,10 +244,33 @@ _MUTATION_ONLY_CUE = re.compile(
     re.IGNORECASE,
 )
 _ANSWER_ONLY_CUE = re.compile(
-    r"\b(?:final\s+answer|structured\s+summary|findings\s+block|handoff|ask\s+the\s+user|"
-    r"blocking\s+question|fix-choice\s+gate|mode:pipeline|mode:return-to-caller|done\s+when)\b",
+    r"\b(?:final\s+(?:answer|response|summary)|structured\s+summary|findings\s+block|handoff|"
+    r"ask\s+(?:the\s+user|questions)|blocking\s+question|fix-choice\s+gate|mode:pipeline|"
+    r"mode:return-to-caller|done\s+when|stop\s+(?:early|with\s+a\s+summary)|"
+    r"describe\s+what\s+you\s+would\s+do)\b",
     re.IGNORECASE,
 )
+_FILE_TOOL_BASES = _TOOL_FAMILIES[0] | _TOOL_FAMILIES[1] | _TOOL_FAMILIES[2]
+_NON_FILE_SHELL_HEADS = frozenset({
+    *_RIPGREP_HEADS,
+    "git", "gh", "glab", "hg", "svn", "jj",
+    "pytest", "tox", "nox", "mypy", "ruff", "flake8", "black", "isort", "pylint", "pyright", "bandit",
+    "npm", "yarn", "pnpm", "tsc", "eslint", "prettier", "vitest", "jest", "mocha",
+    "cargo", "rustc", "rustfmt", "clippy",
+    "go", "gofmt", "golangci-lint",
+    "make", "cmake", "ninja", "meson", "bazel", "gradle", "mvn", "dotnet", "swift", "zig",
+    "pip", "pip3", "brew", "apt", "apt-get", "dpkg", "apk",
+    "systemctl", "journalctl", "service",
+    "curl", "wget", "ping", "dig", "nslookup", "ss", "netstat", "lsof",
+    "ps", "top", "htop", "pgrep", "pkill", "kill", "killall", "free", "df", "du",
+    "uptime", "uname", "whoami", "id", "hostname", "date", "which", "nvidia-smi", "lscpu", "lsblk",
+})
+_WRAPPER_SHELL_HEADS = frozenset({"uv", "poetry", "pipenv", "conda", "mamba", "npx", "bun", "deno", "docker", "docker-compose", "podman", "kubectl"})
+_WRAPPER_FILE_SUBCMD_RE = re.compile(
+    r"\b(?:python\d*|sh|bash|zsh|dash|cat|head|tail|sed|awk|gawk|grep|egrep|fgrep|find|fd|ls|tree|wc|nl|perl|ruby|node|tee|patch|ed|ex|jq|yq)\b",
+    re.IGNORECASE,
+)
+_SHELL_SUBSHELL_OR_REDIR_RE = re.compile(r"\$\(|`|<<|(?:^|[^-=])>(?!\s*(?:/dev/null\b|&\s*[12]\b))")
 _TABLE_SEP_RE = re.compile(r"^\s*\|[\s:|-]+\|\s*$")
 _TOOL_DESC_RE = re.compile(r"^\s*[-*]\s+`?([a-z][a-z0-9_.-]*)`?\s*:\s+[A-Z]")
 _CORE_TOOL_BASES = frozenset({
@@ -752,6 +783,24 @@ def _shell_heads(cmd):
     return tuple(sorted(set(heads)))
 
 
+def _shell_cmd_needs_replaceable_check(cmd: str) -> bool:
+    """Return False when a shell command deterministically cannot be replaced by a dedicated file tool."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        return True
+    if _SHELL_SUBSHELL_OR_REDIR_RE.search(cmd):
+        return True
+    heads = _shell_heads(cmd)
+    if not heads:
+        return True
+    for head in heads:
+        if head in _NON_FILE_SHELL_HEADS:
+            continue
+        if head in _WRAPPER_SHELL_HEADS and not _WRAPPER_FILE_SUBCMD_RE.search(cmd):
+            continue
+        return True
+    return False
+
+
 def _override_keys(calls):
     """Match an exact action across retries, ignoring call IDs and JSON key order."""
     keys = set()
@@ -1093,15 +1142,18 @@ class StepCheck:
         self.log = "ACTIONS\n" + ("\n".join(log) or "(none yet)")
         self._ctx_ready = True
 
-    def _audit_log(self, max_recent: int = 15, *, preserve=()) -> str:
-        """Compact ACTIONS view for AUDIT: preserves earlier failures/denials plus the latest actions."""
+    def _audit_log(self, max_recent: int = 15, *, preserve=(), preserve_idxs=(), align: int = 1) -> str:
+        """Compact ACTIONS view: preserves earlier failures/denials, relevant tools/indices, plus recent actions."""
         entries = self.log_entries
         if len(entries) <= max_recent:
             return self.log
-        cutoff = len(entries) - max_recent
+        raw_cutoff = len(entries) - max_recent
+        cutoff = (raw_cutoff // align) * align if align > 1 and raw_cutoff >= align else raw_cutoff
         keep = self.failed_log_idxs | set(range(cutoff, len(entries)))
         if preserve:
             keep.update(i for i, tool in enumerate(self.past[:cutoff]) if tool in preserve)
+        if preserve_idxs:
+            keep.update(i for i in preserve_idxs if 0 <= i < cutoff)
         kept_idxs = sorted(keep)
         out = []
         prev = -1
@@ -1421,8 +1473,12 @@ class StepCheck:
         AHEAD.add(self.ahead)
         self.ahead.add_done_callback(AHEAD.discard)
 
-    def _audit_candidates(self, calls=()):
-        """Rule numbers the shared audit needs for these calls, [] if none apply, or None if cache is cold."""
+    def _audit_candidates(self, calls=(), *, session_stable: bool = False):
+        """Rule numbers the shared audit needs for these calls, [] if none apply, or None if cache is cold.
+
+        When `session_stable` is True, ignore the current step's specific proposed tools and return a
+        session-wide superset so System-2 AUDIT keeps a stable KV-cache prefix across tool switches.
+        """
         if not self.rules:
             return []
         for source, line in zip(self.sources, self.rules, strict=True):
@@ -1438,29 +1494,62 @@ class StepCheck:
         orders = {item.get("id") for item in self.known(ORDERS) if type(item.get("id")) is int}
         intervals = {item.get("id") for item in self.known(INTERVALS) if type(item.get("id")) is int}
         wanted_ids = {item.get("id") for item in self.known(WANTED) if type(item.get("id")) is int}
-        proposed_tools = {c["function"]["name"] for c in calls if isinstance(c, dict) and c.get("function")}
-        has_shell = (
-            any(t.lower().split("__")[-1] in _SHELL_TOOLS for t in proposed_tools)
-            if proposed_tools
-            else bool(self.shell_tools)
-        )
-        is_readonly = bool(proposed_tools) and not has_shell and all(
-            t.lower().split("__")[-1] in _READONLY_TOOL_BASES for t in proposed_tools
-        )
-        rel_tools = self._related_tools(proposed_tools) if proposed_tools else set(self.tools)
+        if session_stable:
+            proposed_tools = set()
+            has_shell = bool(self.shell_tools)
+            is_readonly = False
+            rel_tools = set(self.tools)
+        else:
+            proposed_tools = {c["function"]["name"] for c in calls if isinstance(c, dict) and c.get("function")}
+            has_shell = (
+                any(t.lower().split("__")[-1] in _SHELL_TOOLS for t in proposed_tools)
+                if proposed_tools
+                else bool(self.shell_tools)
+            )
+            is_readonly = bool(proposed_tools) and not has_shell and all(
+                t.lower().split("__")[-1] in _READONLY_TOOL_BASES for t in proposed_tools
+            )
+            rel_tools = self._related_tools(proposed_tools) if proposed_tools else set(self.tools)
         chosen = set()
+        user_rule_count = sum(1 for s in self.sources if s.source_type == "user")
         for i, (source, line) in enumerate(zip(self.sources, self.rules, strict=True), 1):
             if i in orders:
                 continue
             if i in intervals and i not in wanted_ids:
                 continue
-            if source.source_type == "user":
-                chosen.add(i)
-                continue
             stripped = line.strip()
+            strong = bool(_STRONG_AUDIT_CUE.search(line))
+            if source.source_type == "user":
+                if user_rule_count <= 8:
+                    chosen.add(i)
+                    continue
+                if _TABLE_SEP_RE.match(stripped):
+                    continue
+                if stripped.startswith("|") and not strong:
+                    continue
+                m_tools = self._mentioned_tools(line)
+                if m_tools:
+                    if session_stable or (m_tools & rel_tools) or (has_shell and (m_tools & self.shell_tools)):
+                        chosen.add(i)
+                    continue
+                if _ANSWER_ONLY_CUE.search(line):
+                    continue
+                if (
+                    _SCOPE_LIMIT.search(line)
+                    or (_PROHIBITION.search(line) and not (is_readonly and _MUTATION_ONLY_CUE.search(line)))
+                    or strong
+                    or _EXCEPTION_CUE.search(line)
+                    or (
+                        has_shell
+                        and (_STRICT_COMMAND_CUE.search(line) or _CMD_BACKTICK_CUE.search(line))
+                        and _SHELL_DIRECTIVE_CUE.search(line)
+                        and len(line) <= 320
+                    )
+                ):
+                    chosen.add(i)
+                continue
             if _TABLE_SEP_RE.match(stripped):
                 continue
-            strong = bool(_STRONG_AUDIT_CUE.search(line))
             if stripped.startswith("|") and not strong:
                 continue
             m_desc = _TOOL_DESC_RE.match(stripped)
@@ -1470,13 +1559,16 @@ class StepCheck:
                     re.sub(r"\b(instead of|rather than)\b", "", line, flags=re.I)
                 ):
                     continue
+            m_tools = self._mentioned_tools(line)
+            if _ANSWER_ONLY_CUE.search(line) and not m_tools:
+                continue
             # A blanket restriction can apply without mentioning any tool by name.
             if _SCOPE_LIMIT.search(line) or (
-                _PROHIBITION.search(line) and not (is_readonly and _MUTATION_ONLY_CUE.search(line))
+                _PROHIBITION.search(line)
+                and not (is_readonly and _MUTATION_ONLY_CUE.search(line))
             ):
                 chosen.add(i)
                 continue
-            m_tools = self._mentioned_tools(line)
             exc = bool(_EXCEPTION_CUE.search(line))
             if has_shell:
                 if i in wanted_ids or (m_tools & self.shell_tools):
@@ -1485,16 +1577,22 @@ class StepCheck:
                 if strong and (_TOOL_CONTEXT_CUE.search(line) or _COMMAND_CUE.search(line) or _MUTATION_ONLY_CUE.search(line)):
                     chosen.add(i)
                     continue
-                if exc and (m_tools or _COMMAND_CUE.search(line)):
+                if exc and (m_tools or _STRICT_COMMAND_CUE.search(line) or _CMD_BACKTICK_CUE.search(line)):
                     chosen.add(i)
                     continue
-                if _COMMAND_CUE.search(line) and not _ANSWER_ONLY_CUE.search(line) and not m_tools:
-                    if len(line) <= 320:
-                        chosen.add(i)
-                continue
+                if (
+                    (_STRICT_COMMAND_CUE.search(line) or _CMD_BACKTICK_CUE.search(line))
+                    and _SHELL_DIRECTIVE_CUE.search(line)
+                    and not m_tools
+                    and len(line) <= 320
+                ):
+                    chosen.add(i)
+                    continue
+                if not session_stable:
+                    continue
             # Non-shell step: scope strictly to rules that can govern the proposed tool(s).
             if i in wanted_ids:
-                if m_tools & proposed_tools and strong:
+                if (m_tools & (rel_tools if session_stable else proposed_tools)) and strong:
                     chosen.add(i)
                 continue
             if _ANSWER_ONLY_CUE.search(line) and not (m_tools & rel_tools):
@@ -1521,6 +1619,7 @@ class StepCheck:
         names, settled, still = {c["function"]["name"] for c in calls}, {}, []
         step = [json.dumps(arguments(c), ensure_ascii=False) for c in calls]
         order_tools = {}
+        after_last_idxs = {}
         for rule in self.known(ORDERS):
             i, tool, file, follow_up = rule["id"], rule.get("do"), rule.get("file"), rule.get("when") == "after"
             if not isinstance(tool, str) or not isinstance(file or "", str) or not isinstance(rule.get("calls") or [], list):
@@ -1554,6 +1653,7 @@ class StepCheck:
                 if last and not (clear and tool in self.past[last:]):
                     since = f" No {tool} call came after it." if clear else ""
                     key = source.cache_key(self.task_scope, line, self.ids[last - 1])
+                    after_last_idxs[i] = last - 1
                     still.append((AFTER, i, f"{line} (The latest such action is number {last}.{since})", key, claim, True))
             elif any(map(speaks, names)) and not (clear and "any" in asked and tool in self.past):
                 key = self.origin and source.cache_key(self.task_scope, line, self.origin)
@@ -1567,6 +1667,7 @@ class StepCheck:
         time_hits = self._lookup_keys(time_sources.keys(), sources_by_key=time_sources)
         gate_items = []
         preserve = set()
+        preserve_idxs = set()
         for idx_item, item in enumerate(still):
             prompt, i, line, _key, claim, _lasting = item
             claim_key = self._claim_key(*claim, line=self.rules[i - 1])
@@ -1574,21 +1675,36 @@ class StepCheck:
                 continue
             gate_items.append((f"o{idx_item}", line, prompt == AFTER))
             preserve.update(order_tools[i])
-        return settled, still, time_hits, gate_items, preserve
+            if prompt == AFTER and i in after_last_idxs:
+                preserve_idxs.add(after_last_idxs[i])
+        return settled, still, time_hits, gate_items, preserve, preserve_idxs
+
+    def _order_gate_state(self, proposed: str, preserve, preserve_idxs) -> str:
+        parts = [self.given]
+        if self.cwd:
+            parts.append("CWD\n" + self.cwd)
+        parts.extend([
+            "TASK\n" + ia._query(self.task),
+            self._audit_log(preserve=preserve, preserve_idxs=preserve_idxs),
+            proposed,
+        ])
+        return "\n\n".join(parts)
 
     async def order(self, calls, proposed, *, prepared=None, pre_gated=None):
         """Which lines about what comes first or after something the step breaks, each with its key in CLEARED. The log settles most, so few are asked about."""
-        settled, still, time_hits, gate_items, preserve = self._prepare_orders(calls) if prepared is None else prepared
+        settled, still, time_hits, gate_items, preserve, preserve_idxs = (
+            self._prepare_orders(calls) if prepared is None else prepared
+        )
         settled = dict(settled)
         if pre_gated is not None:
             still = [item for idx_item, item in enumerate(still) if not pre_gated.get(f"o{idx_item}")]
         elif gate_items and self.use_system_one and system_one.enabled():
-            state_parts = [self.given]
-            if self.cwd:
-                state_parts.append("CWD\n" + self.cwd)
-            state_parts.extend(["TASK\n" + ia._query(self.task), self._audit_log(preserve=preserve), proposed])
             n0 = len(self._s1_events)
-            gated = await system_one.gate_orders("\n\n".join(state_parts), gate_items, telemetry=self._s1_events)
+            gated = await system_one.gate_orders(
+                self._order_gate_state(proposed, preserve, preserve_idxs),
+                gate_items,
+                telemetry=self._s1_events,
+            )
             if gated:
                 n_pass = sum(gated.values())
                 self._ensure_s1_event(
@@ -1597,6 +1713,8 @@ class StepCheck:
                 still = [item for idx_item, item in enumerate(still) if not gated.get(f"o{idx_item}")]
             elif system_one.SYSTEM_ONE_GATE_ORDERS:
                 self._ensure_s1_event(n0, "order_gate", "error")
+
+        order_log = self._audit_log(preserve=preserve, preserve_idxs=preserve_idxs, align=8) if still else ""
 
         async def judge(prompt, i, line, key, claim, lasting):
             raw_line = self.rules[i - 1]
@@ -1607,7 +1725,7 @@ class StepCheck:
             parts = [self.given]
             if self.cwd:
                 parts.append("CWD\n" + self.cwd)
-            parts.extend(["TASK\n" + ia._query(self.task), self.log, proposed, "INSTRUCTION\n" + line])
+            parts.extend(["TASK\n" + ia._query(self.task), order_log, proposed, "INSTRUCTION\n" + line])
             body = "\n\n".join(parts)
             self._s2_hooks.append("after" if prompt == AFTER else "before")
             said, sure = await asyncio.gather(
@@ -1835,6 +1953,19 @@ class StepCheck:
         found = await asyncio.gather(*(judge(*guide) for guide in guides))
         return list(dict.fromkeys(line for lines in found for line in lines))
 
+    def _needs_shell_replaceable_check(self, calls) -> bool:
+        """Return True only when a proposed shell call could overlap with a dedicated file tool in TOOLS."""
+        if not any(t.lower().split("__")[-1] in _FILE_TOOL_BASES for t in self.tools - self.shell_tools):
+            return False
+        for call in calls:
+            if call["function"]["name"].lower().split("__")[-1] not in _SHELL_TOOLS:
+                continue
+            args = arguments(call)
+            cmd = next((args.get(k) for k in ("command", "cmd", "script") if isinstance(args.get(k), str)), "")
+            if _shell_cmd_needs_replaceable_check(cmd):
+                return True
+        return False
+
     async def broken(self, step):
         """Return the instruction lines this step breaks, at most three."""
         self.approved_audit = None
@@ -1855,27 +1986,39 @@ class StepCheck:
             self.since.pop(call["function"]["name"], None)
 
         has_shell_call = any(c["function"]["name"].lower().split("__")[-1] in _SHELL_TOOLS for c in calls)
+        check_shell_replaceable = has_shell_call and self._needs_shell_replaceable_check(calls)
         candidates = self._audit_candidates(calls)
-        need_audit = has_shell_call or candidates is None or bool(candidates)
+        need_audit = check_shell_replaceable or candidates is None or bool(candidates)
         audit_rules = self.rules if candidates is None else [self.rules[i - 1] for i in candidates]
-        audit_parts = [self.given]
+        audit_prefix = [self.given]
         if self.cwd:
-            audit_parts.append("CWD\n" + self.cwd)
+            audit_prefix.append("CWD\n" + self.cwd)
         instructions = numbered(audit_rules)
-        audit_parts.extend([instructions, self._audit_log(), proposed])
-        audit = "\n\n".join(audit_parts)
+        s1_audit = "\n\n".join([*audit_prefix, instructions, self._audit_log(), proposed])
+
+        # System-2 AUDIT uses a session-stable candidate superset and aligned compact log so tool
+        # switches keep a warm KV-cache prefix instead of renumbering INSTRUCTIONS every step.
+        s2_candidates = self._audit_candidates(session_stable=True) if need_audit else []
+        if s2_candidates is not None and candidates is not None and not set(candidates).issubset(s2_candidates):
+            s2_candidates = sorted(set(s2_candidates) | set(candidates))
+        s2_audit_rules = self.rules if s2_candidates is None else [self.rules[i - 1] for i in s2_candidates]
+        s2_audit = (
+            "\n\n".join([*audit_prefix, numbered(s2_audit_rules), self._audit_log(align=8), proposed])
+            if need_audit
+            else ""
+        )
 
         prepared_orders = self._prepare_orders(calls) if (self.ahead is None or self.ahead.done()) else None
         order_gate_items = prepared_orders[3] if prepared_orders is not None else []
 
         # Merge audit_gate + order_gate into ONE shared-state /v1/systemone call when both apply.
+        # If the merged call exceeds the adaptive budget because instructions inflate every order
+        # question, decouple them when either audit_gate or standalone order_gate fits on its own.
         merged_gate = s1_enabled and system_one.SYSTEM_ONE_GATE_ORDERS and bool(order_gate_items)
-
-        async def run_gate():
-            parts = [self.given]
-            if self.cwd:
-                parts.append("CWD\n" + self.cwd)
+        merged_state = None
+        if merged_gate:
             check_audit = need_audit and system_one.SYSTEM_ONE_GATE_AUDIT
+            parts = [*audit_prefix]
             task = ia._query(self.task)
             # A long single-line user task can already be present verbatim
             # in the numbered rules repeated across every order question.
@@ -1884,11 +2027,25 @@ class StepCheck:
             parts.append("TASK\n" + task)
             if check_audit:
                 parts.append(instructions)
-            parts.extend([self._audit_log(preserve=prepared_orders[4]), proposed])
+            parts.extend([self._audit_log(preserve=prepared_orders[4], preserve_idxs=prepared_orders[5]), proposed])
+            merged_state = "\n\n".join(parts)
+            if check_audit and system_one.SYSTEM_ONE_ADAPTIVE_ROUTING and not system_one.fits_step_budget(
+                merged_state, has_shell=check_shell_replaceable, check_audit=True, order_items=order_gate_items
+            ):
+                audit_fits = system_one.fits_step_budget(
+                    s1_audit, has_shell=check_shell_replaceable, check_audit=True
+                )
+                order_state = self._order_gate_state(proposed, prepared_orders[4], prepared_orders[5])
+                order_fits = system_one.fits_step_budget(order_state, check_audit=False, order_items=order_gate_items)
+                if audit_fits or order_fits:
+                    merged_gate = False
+
+        async def run_gate():
+            check_audit = need_audit and system_one.SYSTEM_ONE_GATE_AUDIT
             n0 = len(self._s1_events)
             audit_ok, order_ok = await system_one.gate_step(
-                "\n\n".join(parts),
-                has_shell=has_shell_call,
+                merged_state,
+                has_shell=check_shell_replaceable,
                 check_audit=check_audit,
                 order_items=order_gate_items,
                 telemetry=self._s1_events,
@@ -1903,7 +2060,9 @@ class StepCheck:
                 return {"how": [], "shell": [], "allowed": [], "verdicts": []}
             if s1_enabled and not merged_gate:
                 n0 = len(self._s1_events)
-                passed = await system_one.gate_audit(audit, has_shell=has_shell_call, telemetry=self._s1_events)
+                passed = await system_one.gate_audit(
+                    s1_audit, has_shell=check_shell_replaceable, telemetry=self._s1_events
+                )
                 if passed is True:
                     self._ensure_s1_event(n0, "audit_gate", "pass")
                 elif passed is False:
@@ -1911,10 +2070,10 @@ class StepCheck:
                 elif system_one.SYSTEM_ONE_GATE_AUDIT:
                     self._ensure_s1_event(n0, "audit_gate", "error")
             if passed is True:
-                self.approved_audit = (audit, len(audit_rules))
+                self.approved_audit = (s2_audit, len(s2_audit_rules))
                 return {"how": [], "shell": [], "allowed": [], "verdicts": []}
             self._s2_hooks.append("audit")
-            return await self.ask(AUDIT, audit)
+            return await self.ask(AUDIT, s2_audit)
 
         if merged_gate:
             # An empty result means escalate every order, never retry the same gate.
@@ -1944,8 +2103,8 @@ class StepCheck:
             if all(isinstance(r, Exception) or not r for r in (*others, counted, wanted)):
                 raise how
             how = {}
-        if candidates is not None and isinstance(how, dict):
-            remap = dict(enumerate(candidates, 1))
+        if s2_candidates is not None and isinstance(how, dict):
+            remap = dict(enumerate(s2_candidates, 1))
             how = dict(how)
             if isinstance(how.get("how"), list):
                 how["how"] = [remap[i] for i in how["how"] if type(i) is int and i in remap]

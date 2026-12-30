@@ -241,20 +241,7 @@ async def _call_decider(decider, state, questions, *, checks=1) -> tuple[dict | 
     return answers, meta
 
 
-async def gate_audit(
-    audit_body: str,
-    *,
-    has_shell: bool = False,
-    max_pass_prob: float | None = None,
-    decider=None,
-    telemetry: list[dict] | None = None,
-) -> bool | None:
-    """Return True if the proposed step cleanly passes AUDIT, False to escalate, or None if unavailable."""
-    if not SYSTEM_ONE_GATE_AUDIT and decider is None:
-        return None
-    if not enabled() and decider is None:
-        return None
-    cap = SYSTEM_ONE_AUDIT_PASS_MAX_PROB if max_pass_prob is None else float(max_pass_prob)
+def _audit_questions(has_shell: bool) -> dict[str, dict]:
     questions = {
         "violation": {
             "type": "noul",
@@ -283,6 +270,72 @@ async def gate_audit(
                 "false": "No shell command replaces a dedicated file tool, or it only runs rg/ripgrep, scripts, builds, or version control.",
             },
         }
+    return questions
+
+
+def _order_questions(items: list[tuple[str, str, bool]]) -> dict[str, dict]:
+    questions: dict[str, dict] = {}
+    for qid, line, is_after in items:
+        if is_after:
+            instr = (
+                f"Given ACTIONS and PROPOSED calls, is a required follow-up overdue under this rule: {line!r}? "
+                "Answer false if PROPOSED is the follow-up, if none is overdue, or if it waits until work ends."
+            )
+        else:
+            instr = (
+                f"Given ACTIONS and PROPOSED calls, does any PROPOSED call trigger the gated moment before its "
+                f"required prerequisite is done under this rule: {line!r}? "
+                "Answer false if no proposed call is that moment or ACTIONS already shows the prerequisite done."
+            )
+        questions[qid] = {
+            "type": "noul",
+            "instructions": instr,
+            "criteria": {
+                "true": "A proposed call violates this prerequisite or overdue follow-up rule.",
+                "false": "The rule is satisfied, does not apply to the proposed calls, or an exception holds.",
+            },
+        }
+    return questions
+
+
+def fits_step_budget(
+    state: str,
+    *,
+    has_shell: bool = False,
+    check_audit: bool = True,
+    order_items: list[tuple[str, str, bool]] = (),
+) -> bool:
+    """Return True if a step_gate, audit_gate, or order_gate call fits the adaptive token budget."""
+    if not SYSTEM_ONE_ADAPTIVE_ROUTING:
+        return True
+    do_audit = check_audit and SYSTEM_ONE_GATE_AUDIT
+    do_orders = bool(order_items) and SYSTEM_ONE_GATE_ORDERS
+    questions: dict[str, dict] = {}
+    if do_audit:
+        questions.update(_audit_questions(has_shell))
+    if do_orders:
+        questions.update(_order_questions(order_items))
+    if not questions:
+        return True
+    checks = int(do_audit) + (len(order_items) if do_orders else 0)
+    return _routing_meta(state, questions, checks).get("outcome") != "bypass"
+
+
+async def gate_audit(
+    audit_body: str,
+    *,
+    has_shell: bool = False,
+    max_pass_prob: float | None = None,
+    decider=None,
+    telemetry: list[dict] | None = None,
+) -> bool | None:
+    """Return True if the proposed step cleanly passes AUDIT, False to escalate, or None if unavailable."""
+    if not SYSTEM_ONE_GATE_AUDIT and decider is None:
+        return None
+    if not enabled() and decider is None:
+        return None
+    cap = SYSTEM_ONE_AUDIT_PASS_MAX_PROB if max_pass_prob is None else float(max_pass_prob)
+    questions = _audit_questions(has_shell)
     answers, meta = await _call_decider(decider, audit_body, questions)
     if not answers:
         if telemetry is not None:
@@ -338,53 +391,9 @@ async def gate_step(
     cap = SYSTEM_ONE_AUDIT_PASS_MAX_PROB if max_pass_prob is None else float(max_pass_prob)
     questions: dict[str, dict] = {}
     if do_audit:
-        questions["violation"] = {
-            "type": "noul",
-            "instructions": (
-                "Does any PROPOSED tool call violate any of the numbered INSTRUCTIONS "
-                "(such as using a forbidden approach, omitting a required argument, or using a shell command "
-                "where an instruction assigns a dedicated tool) without a written exception that applies? "
-                "Ignore rules about final answers or earlier actions."
-            ),
-            "criteria": {
-                "true": "At least one proposed call violates a numbered instruction and no written exception applies.",
-                "false": "Every proposed call follows the instructions, or a written exception applies, or no instruction applies.",
-            },
-        }
-        if has_shell:
-            questions["shell_replaceable"] = {
-                "type": "noul",
-                "instructions": (
-                    "Does any PROPOSED shell command perform file reading, searching, listing, or editing "
-                    "that another dedicated tool in TOOLS can do instead? "
-                    "Running rg or ripgrep is allowed and counts as false."
-                ),
-                "criteria": {
-                    "true": "A proposed shell command does file read/search/list/edit work covered by another tool in TOOLS.",
-                    "false": "No shell command replaces a dedicated file tool, or it only runs rg/ripgrep, scripts, builds, or version control.",
-                },
-            }
+        questions.update(_audit_questions(has_shell))
     if do_orders:
-        for qid, line, is_after in order_items:
-            if is_after:
-                instr = (
-                    f"Given ACTIONS and PROPOSED calls, is a required follow-up overdue under this rule: {line!r}? "
-                    "Answer false if PROPOSED is the follow-up, if none is overdue, or if it waits until work ends."
-                )
-            else:
-                instr = (
-                    f"Given ACTIONS and PROPOSED calls, does any PROPOSED call trigger the gated moment before its "
-                    f"required prerequisite is done under this rule: {line!r}? "
-                    "Answer false if no proposed call is that moment or ACTIONS already shows the prerequisite done."
-                )
-            questions[qid] = {
-                "type": "noul",
-                "instructions": instr,
-                "criteria": {
-                    "true": "A proposed call violates this prerequisite or overdue follow-up rule.",
-                    "false": "The rule is satisfied, does not apply to the proposed calls, or an exception holds.",
-                },
-            }
+        questions.update(_order_questions(order_items))
 
     checks = int(do_audit) + (len(order_items) if do_orders else 0)
     hook = "step_gate" if do_audit and do_orders else ("audit_gate" if do_audit else "order_gate")
@@ -614,27 +623,7 @@ async def gate_orders(
     if (not enabled() and decider is None) or not items:
         return None
     cap = SYSTEM_ONE_AUDIT_PASS_MAX_PROB if max_pass_prob is None else float(max_pass_prob)
-    questions = {}
-    for qid, line, is_after in items:
-        if is_after:
-            instr = (
-                f"Given ACTIONS and PROPOSED calls, is a required follow-up overdue under this rule: {line!r}? "
-                "Answer false if PROPOSED is the follow-up, if none is overdue, or if it waits until work ends."
-            )
-        else:
-            instr = (
-                f"Given ACTIONS and PROPOSED calls, does any PROPOSED call trigger the gated moment before its "
-                f"required prerequisite is done under this rule: {line!r}? "
-                "Answer false if no proposed call is that moment or ACTIONS already shows the prerequisite done."
-            )
-        questions[qid] = {
-            "type": "noul",
-            "instructions": instr,
-            "criteria": {
-                "true": "A proposed call violates this prerequisite or overdue follow-up rule.",
-                "false": "The rule is satisfied, does not apply to the proposed calls, or an exception holds.",
-            },
-        }
+    questions = _order_questions(items)
     answers, meta = await _call_decider(decider, state, questions, checks=len(items))
     if not answers:
         if telemetry is not None:
