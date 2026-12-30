@@ -423,10 +423,10 @@
           <thead>
             <tr>
               <th>Time</th><th>Status</th><th>Tier</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
-              <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Hidden tok</th>
+              <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Total</th><th class="num">Hidden tok</th>
             </tr>
           </thead>
-          <tbody id="live-tbody"><tr><td colspan="12" class="empty">Waiting for live checks…</td></tr></tbody>
+          <tbody id="live-tbody"><tr><td colspan="13" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
       <div class="pager" id="live-pager"></div>
@@ -1509,7 +1509,7 @@ function renderLiveTable() {
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="12" class="empty">Waiting for live checks…</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="13" class="empty">Waiting for live checks…</td></tr>`;
     renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
@@ -1527,6 +1527,7 @@ function renderLiveTable() {
       <td data-label="Rule source">${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
         ? r.rule_sources[line].map(s => renderSource(s)).join("") : renderSource({})).join("") || "—"}</td>
       <td class="num" data-label="Check">${fmtMs(r.check_ms)}</td>
+      <td class="num" data-label="Total">${fmtMs(r.total_ms)}</td>
       <td class="num" data-label="Hidden tok">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
   renderPager("live-pager", start, pageSize, rows.length, (off) => {
