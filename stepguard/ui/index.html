@@ -74,7 +74,7 @@
   .btn.active { background: var(--blue); color: #11111b; border-color: var(--blue); font-weight: 700; }
   .btn.danger { color: var(--red); border-color: rgba(243,139,168,0.35); }
   .btn.danger:hover { background: rgba(243,139,168,0.14); }
-  main { max-width: 1480px; margin: 0 auto; padding: 18px 20px 48px; }
+  main { width: 100%; padding: 18px 20px 48px; }
   .tab { display: none; }
   .tab.active { display: block; }
 
@@ -120,6 +120,10 @@
   .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .mono { font-family: var(--mono); font-size: 12px; }
   .trunc { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tab-live th, #tab-live td { padding: 7px 8px; }
+  #tab-live td.trunc { max-width: clamp(160px, 18vw, 380px); }
+  #tab-live td.mono { overflow-wrap: anywhere; }
+  #tab-live td[data-label="Time"], #tab-live td.num { overflow-wrap: normal; white-space: nowrap; }
 
   .badge {
     display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px;
@@ -136,7 +140,8 @@
   .b-s1s2 { background: rgba(250,179,135,0.16); color: var(--peach); border: 1px solid rgba(250,179,135,0.32); }
   .b-s2 { background: rgba(137,180,250,0.16); color: var(--blue); border: 1px solid rgba(137,180,250,0.32); }
 
-  .split { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
+  .split { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .split > * { min-width: 0; }
   @media (max-width: 980px) { .split { grid-template-columns: 1fr; } }
   .sess-list { max-height: 74vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
   .sess-item {
@@ -1119,6 +1124,7 @@ document.getElementById("favicon-link").href = api("/favicon.svg");
 
 const intervalSelect = document.getElementById("refresh-interval");
 const intervalKey = `stepguard:${BASE}:refresh-interval`;
+const tabKey = `stepguard:${BASE}:active-tab`;
 try {
   const saved = localStorage.getItem(intervalKey);
   if ([...intervalSelect.options].some(o => o.value === saved)) intervalSelect.value = saved;
@@ -1561,6 +1567,7 @@ async function loadLiveFeed() {
 
 function switchTab(tab) {
   state.tab = tab;
+  try { localStorage.setItem(tabKey, tab); } catch {}
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("active", s.id === `tab-${tab}`));
   refreshActive();
@@ -1775,10 +1782,23 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) autoRefresh();
 });
 
-// Preload recent traces into the live feed on page load so it isn't empty on refresh.
-loadLiveFeed().catch(() => {});
+let initialTab = "overview";
+try {
+  const savedTab = localStorage.getItem(tabKey);
+  if (savedTab && [...document.querySelectorAll("#tabs button")].some((b) => b.dataset.tab === savedTab)) {
+    initialTab = savedTab;
+  }
+} catch {}
 
-Promise.resolve(loadOverview()).then(touchUpdated).catch(() => {});
+if (initialTab !== "live") {
+  // Preload recent traces into the live feed on page load so it isn't empty when switching tabs.
+  loadLiveFeed().catch(() => {});
+}
+if (initialTab !== "overview") {
+  // Populate route/model/client filter facets even when restoring directly onto another tab.
+  loadOverview().catch(() => {});
+}
+switchTab(initialTab);
 connectSSE();
 </script>
 </body>
