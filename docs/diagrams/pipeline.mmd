@@ -1,0 +1,14 @@
+flowchart TD
+    R["Incoming request"] --> F["Stage 1 - Filter instructions"]
+    F -->|"No count, tool, or order cues"| SKIP["Skip line without a model call or cache entry"]
+    F -->|"Candidate line"| K["Stage 2 - Check v4 cache"]
+    K -->|"Hit"| READY["Rule metadata ready"]
+    K -->|"Miss"| CLS["Classify line with projected tools"]
+    CLS --> READY
+    READY -->|"Enabled and within budget"| S1["Stage 3 - System-1 gate"]
+    S1 -->|"High-confidence PASS"| OUT["Forward original calls to agent"]
+    S1 -->|"Flagged, uncertain, or unavailable"| AUD["Stage 4 - System-2 audit"]
+    READY -->|"Disabled or over budget"| AUD
+    AUD -->|"No violation"| OUT
+    AUD -->|"Violation found"| RETRY["Ask main model for one replacement"]
+    RETRY --> OUT2["Forward replacement on same stream"]

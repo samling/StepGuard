@@ -6,16 +6,7 @@ StepGuard sits between your agent and any OpenAI-compatible model server. It sup
 
 [How it works](#how-stepguard-works) · [Two-tier System-1 gate](#two-tier-checking-system-1-gate-and-system-2-audit) · [Example](#a-tool-call-before-and-after-a-retry) · [Streaming](#how-streaming-works) · [Caching and speed](#caching-and-classifier-setup) · [Quick start](#quick-start) · [Console](#inspect-a-trace) · [Research](#research-and-design-references)
 
-```mermaid
-flowchart LR
-    A["Agent"] -->|"OpenAI API"| P["StepGuard proxy on port 4010"]
-    P <-->|"Response and retry"| M["Main Model"]
-    P <-->|"Fast checks via /v1/systemone"| S1["Optional System-1 gate"]
-    P <-->|"Audit and rule extraction"| C["Generative Classifier"]
-    P <-->|"Traces and v4 cache"| D[("SQLite WAL")]
-    U["Admin console on port 4011"] <--> D
-    B["Browser"] <-->|"Live SSE"| U
-```
+![The agent connects to the StepGuard proxy, which talks to the models and shares a SQLite database with the console.](docs/images/architecture.png)
 
 ## Why StepGuard exists
 
@@ -34,22 +25,7 @@ StepGuard checks each proposed action at the moment the rule applies: right befo
 
 StepGuard reads only the instructions, tool list, working directory, and action history already present in the request. It checks proposed steps through a four-stage pipeline.
 
-```mermaid
-flowchart TD
-    R["Incoming request"] --> F["Stage 1 - Filter instructions"]
-    F -->|"No count, tool, or order cues"| SKIP["Skip line without a model call or cache entry"]
-    F -->|"Candidate line"| K["Stage 2 - Check v4 cache"]
-    K -->|"Hit"| READY["Rule metadata ready"]
-    K -->|"Miss"| CLS["Classify line with projected tools"]
-    CLS --> READY
-    READY -->|"Enabled and within budget"| S1["Stage 3 - System-1 gate"]
-    S1 -->|"High-confidence PASS"| OUT["Forward original calls to agent"]
-    S1 -->|"Flagged, uncertain, or unavailable"| AUD["Stage 4 - System-2 audit"]
-    READY -->|"Disabled or over budget"| AUD
-    AUD -->|"No violation"| OUT
-    AUD -->|"Violation found"| RETRY["Ask main model for one replacement"]
-    RETRY --> OUT2["Forward replacement on same stream"]
-```
+![StepGuard filters instructions, checks the cache, and uses an optional gate and a generative audit to decide whether to retry.](docs/images/pipeline.png)
 
 ### What StepGuard can catch
 
@@ -70,15 +46,7 @@ StepGuard supports an optional **two-tier architecture**. It pairs a fast **Syst
 - The **System-1 decision model** returns probabilities for binary (`noul`) and categorical (`choice`) questions. A single request can include several questions about the same state.
 - The **System-2 generative classifier** handles large requests directly and checks possible violations, uncertain decisions and gate failures. It extracts the violated rule ID, offending call index, quoted `"unless"` exception and retry reason.
 
-```mermaid
-flowchart TD
-    P["Proposed calls and context"] -->|"Within budget"| G["System-1 gate"]
-    G -->|"All scores at or below 0.15"| PASS["Fast pass without a generative call"]
-    G -->|"Any score above 0.15 or gate failure"| S2["System-2 audit"]
-    P -->|"Over budget"| S2
-    S2 -->|"No violation or written exception"| PASS2["Forward original calls"]
-    S2 -->|"Violation found"| RETRY["One-shot retry with rule feedback"]
-```
+![System-1 passes low-risk calls. High scores, gate failures and over-budget requests go to System-2 for review.](docs/images/two-tier.png)
 
 ### How StepGuard uses System-1 across checks
 
@@ -171,45 +139,7 @@ With `stream: true`, the model sends small Server-Sent Events (SSE) chunks over 
 
 StepGuard streams reasoning live while holding tool-call fragments until the full proposal arrives.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant S as StepGuard
-    participant M as Main Model
-    participant S1 as System-1 Gate
-    participant C as Generative Classifier
-    A->>S: Request with tools (stream: true)
-    S->>M: Start response stream
-    opt read_ahead is eager (separate classifier)
-        S->>C: Classify uncached rules in background
-    end
-    M-->>S: Reasoning chunks
-    S-->>A: Forward reasoning live
-    M-->>S: Tool name and argument fragments
-    Note over S: Hold complete tool call
-    opt read_ahead is deferred (self classifier)
-        S->>C: Classify uncached rules now
-    end
-    alt System-1 gate enabled and within budget
-        S->>S1: Fast pass check (state + rules + CWD + calls)
-        S1-->>S: P(violation) and P(shell_replaceable)
-    end
-    alt System-1 high-confidence PASS
-        S-->>A: Forward original tool call immediately
-    else System-1 flagged, uncertain, unavailable or skipped
-        S->>C: Generative AUDIT against rules, CWD, and history
-        C-->>S: Return findings (rule IDs, call #, reasons)
-        alt No violation
-            S-->>A: Forward original tool call
-        else Violation found
-            S->>M: Retry once with rule and reason
-            M-->>S: Replacement reasoning and tool call
-            S-->>A: Forward replacement on same stream
-        end
-    end
-    S-->>A: End stream
-    S->>S: Save trace to SQLite
-```
+![StepGuard streams reasoning, holds tool calls for review and forwards the original or replacement on the same stream.](docs/images/streaming.png)
 
 The agent always sees one response ID. Reasoning from both attempts can appear in that single response.
 

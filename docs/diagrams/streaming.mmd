@@ -1,0 +1,37 @@
+sequenceDiagram
+    participant A as Agent
+    participant S as StepGuard
+    participant M as Main Model
+    participant S1 as System-1 Gate
+    participant C as Generative Classifier
+    A->>S: Request with tools (stream: true)
+    S->>M: Start response stream
+    opt read_ahead is eager (separate classifier)
+        S->>C: Classify uncached rules in background
+    end
+    M-->>S: Reasoning chunks
+    S-->>A: Forward reasoning live
+    M-->>S: Tool name and argument fragments
+    Note over S: Hold complete tool call
+    opt read_ahead is deferred (self classifier)
+        S->>C: Classify uncached rules now
+    end
+    alt System-1 gate enabled and within budget
+        S->>S1: Fast pass check (state + rules + CWD + calls)
+        S1-->>S: P(violation) and P(shell_replaceable)
+    end
+    alt System-1 high-confidence PASS
+        S-->>A: Forward original tool call immediately
+    else System-1 flagged, uncertain, unavailable or skipped
+        S->>C: Generative AUDIT against rules, CWD, and history
+        C-->>S: Return findings (rule IDs, call #, reasons)
+        alt No violation
+            S-->>A: Forward original tool call
+        else Violation found
+            S->>M: Retry once with rule and reason
+            M-->>S: Replacement reasoning and tool call
+            S-->>A: Forward replacement on same stream
+        end
+    end
+    S-->>A: End stream
+    S->>S: Save trace to SQLite

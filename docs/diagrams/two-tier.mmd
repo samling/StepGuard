@@ -1,0 +1,7 @@
+flowchart TD
+    P["Proposed calls and context"] -->|"Within budget"| G["System-1 gate"]
+    G -->|"All scores at or below 0.15"| PASS["Fast pass without a generative call"]
+    G -->|"Any score above 0.15 or gate failure"| S2["System-2 audit"]
+    P -->|"Over budget"| S2
+    S2 -->|"No violation or written exception"| PASS2["Forward original calls"]
+    S2 -->|"Violation found"| RETRY["One-shot retry with rule feedback"]
