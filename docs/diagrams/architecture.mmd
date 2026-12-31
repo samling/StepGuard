@@ -1,8 +1,8 @@
 flowchart LR
-    A["Agent"] -->|"OpenAI API"| P["StepGuard proxy on port 4010"]
+    A["Agent"] -->|"OpenAI API"| P["StepGuard proxy"]
     P <-->|"Response and retry"| M["Main Model"]
     P <-->|"Fast checks via /v1/systemone"| S1["Optional System-1 gate"]
     P <-->|"Audit and rule extraction"| C["Generative Classifier"]
     P <-->|"Traces and v4 cache"| D[("SQLite WAL")]
-    U["Admin console on port 4011"] <--> D
+    U["Admin console"] <--> D
     B["Browser"] <-->|"Live SSE"| U
