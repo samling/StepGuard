@@ -14,7 +14,7 @@ An agent can solve the right task in the wrong way. Your project's `AGENTS.md` f
 
 Two problems make this behavior common in long agent sessions:
 
-1. **Tool-choice momentum.** Earlier calls in the transcript act as examples for later turns. If the history fills with `bash` calls, the model often reaches for `bash` again. In one DeepSeek session, StepGuard flagged a batch of four shell searches. DeepSeek switched all four calls to `grep` on retry and kept using `grep` on the next three steps without another reminder.
+1. **Tool-choice momentum.** Earlier calls in the transcript act as examples for later turns. If the history fills with `bash` calls, the model often reaches for `bash` again. In one session, StepGuard flagged a batch of four shell searches. The model switched all four calls to `grep` on retry and kept using `grep` on the next three steps without another reminder.
 2. **Rule timing.** A loaded skill may say, "Read the release checklist before you recommend a version." After several tool steps, the model can start an answer and miss that early rule.
 
 StepGuard checks each proposed action at the moment the rule applies: right before your agent receives the tool call or answer. You keep your existing model without retraining it.
@@ -168,7 +168,7 @@ Skipped lines resolve immediately to `[]` with zero LLM calls and zero SQLite ro
 
 ### 3. Avoiding GPU contention (`read_ahead` and `orders_passes`)
 
-A dedicated fast classifier (such as `deepseek-v4.1-flash-lite` or a small sidecar on another node) can classify uncached lines while the main model thinks (`eager`). When `classifier_model` is `self` on the same upstream server, background calls compete with live reasoning on the same GPU.
+With `eager` read-ahead, a dedicated classifier can check uncached lines while the main model generates its response. When `classifier_model` is `self` on the same upstream server, background calls compete with live reasoning on the same GPU.
 
 | Mode | `read_ahead` | `orders_passes` | When to use |
 | --- | --- | --- | --- |
@@ -396,7 +396,7 @@ StepGuard migrates the SQLite schema automatically at startup. To restart only t
 | Does a retry affect reported token counts? | With `sum_retry_usage: true`, StepGuard adds discarded attempt usage to the final response usage. Classifier tokens stay separate. |
 | What if the classifier rejects JSON schemas? | With `structured: auto`, StepGuard tries `json_schema`, then `json_object`, then plain JSON. |
 | Why did a shell search pass? | For rules that prefer a grep tool, StepGuard allows shell commands that run `rg` or `ripgrep`. |
-| Can I add a reranker for large catalogs? | Set `reranker.url` to shortlist large skill catalogs or triage uncached lines. |
+| Can I add a reranker for large catalogs? | Set `reranker.url` and `reranker.model` to shortlist large skill catalogs or triage uncached lines. |
 | Can I add a System-1 decision gate? | [Configure the decision server](#enable-a-system-1-decision-server) with its base URL and model ID. StepGuard sends uncertain or flagged steps to the generative classifier. |
 | How long does StepGuard keep data? | `trace_retention_days` and `max_traces` cap trace history. StepGuard prunes never-hit cache rows older than `cache_unused_days` (default `1`) and rows unused past `trace_retention_days`. `known_cache_capacity` caps total cached entries. |
 

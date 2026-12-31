@@ -18,10 +18,10 @@ storage:
   # Optional legacy JSONL audit mirror (empty disables file mirror; SQLite WAL is always primary):
   jsonl_mirror_path: ""
 
-# Optional CPU cross-encoder reranker (disabled when url is empty).
+# Optional reranker. Set RERANKER_URL and RERANKER_MODEL to use your server.
 reranker:
   url: "${RERANKER_URL:-}"
-  model: "${RERANKER_MODEL:-bge-reranker-v2-m3}"
+  model: "${RERANKER_MODEL:-}"
   api_key: "${RERANKER_API_KEY:-}"
   timeout_s: 2.0
   normalize: "auto"
@@ -29,12 +29,12 @@ reranker:
   skill_min_score: 0.0
   rule_min_score: 0.0
 
-# Optional System-1 decision gate/router (e.g. NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 via /v1/systemone).
+# Optional System-1 gate. Set SYSTEM_ONE_URL and SYSTEM_ONE_MODEL for your /v1/systemone server.
 # An empty URL disables System-1. Large inputs, violations and uncertain decisions
 # go to the configured generative classifier.
 system_one:
   url: "${SYSTEM_ONE_URL:-}"
-  model: "${SYSTEM_ONE_MODEL:-nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4}"
+  model: "${SYSTEM_ONE_MODEL:-}"
   api_key: "${SYSTEM_ONE_API_KEY:-}"
   timeout_s: 3.0
   audit_pass_max_prob: 0.15
@@ -89,21 +89,18 @@ routes:
     # Optional route override; unspecified entries inherit from defaults:
     # cache_line_sources:
     #   user: false
-    classifier_model: "deepseek-v4.1-flash-lite"
-    classifier_params:
-      temperature: 0
-      chat_template_kwargs:
-        enable_thinking: false
-    models:
-      # Optional per-model overrides (matched on request body `model`):
-      deepseek-v4.1-flash-lite:
-        step_check: false
-        workflow_checks: "off"
+    # Use the requested model or set STEPGUARD_CLASSIFIER_MODEL to a dedicated model ID.
+    classifier_model: "${STEPGUARD_CLASSIFIER_MODEL:-self}"
+    # Optional per-model overrides. Replace the key with the request's model ID.
+    # models:
+    #   your-model-id:
+    #     step_check: false
+    #     workflow_checks: "off"
 
   # Example remote OpenAI-compatible provider using client or env Authorization:
   # openai:
   #   upstream_base: "https://api.openai.com/v1"
   #   api_key: "os.environ/OPENAI_API_KEY"
   #   forward_auth: false
-  #   classifier_model: "gpt-4o-mini"
+  #   classifier_model: "your-classifier-model-id"
   #   structured: "auto"
