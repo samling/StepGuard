@@ -41,7 +41,7 @@ StepGuard reads only the instructions, tool list, working directory, and action 
 
 Most agent tool calls follow every instruction. Running a generative LLM audit on every passing step wastes latency and burns tokens. When the classifier shares a server, those audits can also evict the main model's KV cache.
 
-StepGuard supports an optional **two-tier architecture**. It pairs a fast **System-1 decision model** (such as `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` over `/v1/systemone`) with a **System-2 generative classifier**:
+StepGuard supports an optional **two-tier architecture**. It pairs a fast **System-1 decision model** with a **System-2 generative classifier**:
 
 - The **System-1 decision model** returns probabilities for binary (`noul`) and categorical (`choice`) questions. A single request can include several questions about the same state.
 - The **System-2 generative classifier** handles large requests directly and checks possible violations, uncertain decisions and gate failures. It extracts the violated rule ID, offending call index, quoted `"unless"` exception and retry reason.
@@ -62,7 +62,7 @@ All System-1 hooks **fail open**: if `/v1/systemone` times out or returns an err
 
 ### Adaptive routing
 
-With System-1 enabled, StepGuard estimates the input size locally before sending a decision request. The estimate includes the state, question text, criteria and template overhead. Nemotron processes the state for each question, so an audit with a shell question can cost about twice as much as a basic audit.
+With System-1 enabled, StepGuard estimates the input size locally before sending a decision request. The estimate includes the state, question text, criteria and template overhead. StepGuard counts the state once per question, so adding a shell question can roughly double the estimate.
 
 | Generative calls the gate could save | Default token budget | Example |
 | --- | ---: | --- |
@@ -71,38 +71,20 @@ With System-1 enabled, StepGuard estimates the input size locally before sending
 | 3 | 5,500 | An audit and two open orders |
 | 4 or more | 6,000 | Several independent order checks |
 
-Each extra call adds half of `single_max_tokens` up to `batch_max_tokens`. Above the budget, the route's configured classifier receives the usual check input. StepGuard keeps all selected rules and the existing probability thresholds. Set `adaptive_routing: false` to try every enabled gate regardless of size. The defaults reflect Nemotron and DeepSeek Lite timings on Spark. Tune them for the models and hardware you use. Estimates can differ from server token counts.
+Each extra call adds half of `single_max_tokens` up to `batch_max_tokens`. Above the budget, the route's configured classifier receives the usual check input. StepGuard keeps all selected rules and the existing probability thresholds. Set `adaptive_routing: false` to try every enabled gate regardless of size. Tune the token budgets for your models and hardware. Estimates can differ from server token counts.
 
 Second opinions on extracted cache entries use `batch_max_tokens` per question because they have no generative fallback. Unverified entries stay local to the request.
 
 ### Enable a System-1 decision server
 
-Run a single replica of `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` with vLLM (ARM64 and x86-64 images exist). On a single NVIDIA Blackwell GPU, the mixed NVFP4/FP8/BF16 weights load in ~6.7 GiB. Total GPU memory settles near **~8.2 GiB** with 0 GiB KV cache.
+Choose a decision server that supports the `/v1/systemone` API. For one deployment example, see [Nemotron with vLLM](docs/examples/nemotron/README.md).
 
-```bash
-docker run -d \
-  --name nemotron-decision-8b \
-  --restart unless-stopped \
-  --gpus all \
-  --shm-size=2g \
-  --network host \
-  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  vllm/vllm-openai:nemotron-3.5-decision-8b \
-  nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 \
-  --host 0.0.0.0 \
-  --port 8815 \
-  --max-model-len 32768 \
-  --max-num-batched-tokens 32768 \
-  --max-num-seqs 8 \
-  --gpu-memory-utilization 0.12
-```
-
-Then configure `system_one` in `config.yaml` (or pass `SYSTEM_ONE_URL`):
+In `config.yaml`, replace `url` with your server’s base URL and `model` with the model ID it serves. StepGuard appends `/v1/systemone` to the base URL. If you use [the example configuration](config.example.yaml), you can set `SYSTEM_ONE_URL` and `SYSTEM_ONE_MODEL` instead.
 
 ```yaml
 system_one:
-  url: "http://127.0.0.1:8815"
-  model: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+  url: "https://decision.example.com"
+  model: "your-decision-model-id"
   timeout_s: 5.0
   audit_pass_max_prob: 0.15
   choice_min_prob: 0.75
@@ -415,7 +397,7 @@ StepGuard migrates the SQLite schema automatically at startup. To restart only t
 | What if the classifier rejects JSON schemas? | With `structured: auto`, StepGuard tries `json_schema`, then `json_object`, then plain JSON. |
 | Why did a shell search pass? | For rules that prefer a grep tool, StepGuard allows shell commands that run `rg` or `ripgrep`. |
 | Can I add a reranker for large catalogs? | Set `reranker.url` to shortlist large skill catalogs or triage uncached lines. |
-| Can I add a System-1 decision gate? | Set `system_one.url` to a `/v1/systemone` server such as `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`. Clean steps pass in one forward pass and uncertain or broken steps escalate to the generative classifier. |
+| Can I add a System-1 decision gate? | [Configure the decision server](#enable-a-system-1-decision-server) with its base URL and model ID. StepGuard sends uncertain or flagged steps to the generative classifier. |
 | How long does StepGuard keep data? | `trace_retention_days` and `max_traces` cap trace history. StepGuard prunes never-hit cache rows older than `cache_unused_days` (default `1`) and rows unused past `trace_retention_days`. `known_cache_capacity` caps total cached entries. |
 
 ### Skip checks for one request
