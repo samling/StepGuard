@@ -8,12 +8,12 @@ StepGuard sits between your agent and any OpenAI-compatible model server. It sup
 
 ```mermaid
 flowchart LR
-    A["Agent"] -->|"OpenAI API"| P["StepGuard Proxy (:4010)"]
-    P <-->|"Main response & retry"| M["Main Model"]
-    P <-->|"Fast pass/route (/v1/systemone)"| S1["System-1 Decision Model (optional)"]
-    P <-->|"Detailed audit & rule ingestion"| C["Generative Classifier"]
-    P <-->|"Traces & v4 cache"| D[("SQLite WAL")]
-    U["Admin Console (:4011)"] <--> D
+    A["Agent"] -->|"OpenAI API"| P["StepGuard proxy on port 4010"]
+    P <-->|"Response and retry"| M["Main Model"]
+    P <-->|"Fast checks via /v1/systemone"| S1["Optional System-1 gate"]
+    P <-->|"Audit and rule extraction"| C["Generative Classifier"]
+    P <-->|"Traces and v4 cache"| D[("SQLite WAL")]
+    U["Admin console on port 4011"] <--> D
     B["Browser"] <-->|"Live SSE"| U
 ```
 
@@ -36,15 +36,15 @@ StepGuard reads only the instructions, tool list, working directory, and action 
 
 ```mermaid
 flowchart TD
-    R["Incoming request (instructions, tools, CWD, history)"] --> F["1. Instruction pre-filters"]
-    F -->|"No count, tool, or order cues"| SKIP["Skip line (0 LLM calls, 0 cache rows)"]
-    F -->|"Candidate line"| K["2. Canonical v4 cache"]
+    R["Incoming request"] --> F["Stage 1 - Filter instructions"]
+    F -->|"No count, tool, or order cues"| SKIP["Skip line without a model call or cache entry"]
+    F -->|"Candidate line"| K["Stage 2 - Check v4 cache"]
     K -->|"Hit"| READY["Rule metadata ready"]
     K -->|"Miss"| CLS["Classify line with projected tools"]
     CLS --> READY
-    READY -->|"Enabled and within budget"| S1["3. Optional System-1 gate (/v1/systemone)"]
+    READY -->|"Enabled and within budget"| S1["Stage 3 - System-1 gate"]
     S1 -->|"High-confidence PASS"| OUT["Forward original calls to agent"]
-    S1 -->|"Flagged, uncertain, or unavailable"| AUD["4. Generative System-2 audit"]
+    S1 -->|"Flagged, uncertain, or unavailable"| AUD["Stage 4 - System-2 audit"]
     READY -->|"Disabled or over budget"| AUD
     AUD -->|"No violation"| OUT
     AUD -->|"Violation found"| RETRY["Ask main model for one replacement"]
@@ -71,13 +71,13 @@ StepGuard supports an optional **two-tier architecture**. It pairs a fast **Syst
 - The **System-2 generative classifier** handles large requests directly and checks possible violations, uncertain decisions and gate failures. It extracts the violated rule ID, offending call index, quoted `"unless"` exception and retry reason.
 
 ```mermaid
-flowchart LR
-    P["Proposed calls + rules + CWD + history"] -->|"Within budget"| G["System-1 Gate (/v1/systemone)"]
-    G -->|"P(violation) <= 0.15 and P(shell_replaceable) <= 0.15"| PASS["Fast PASS (0 generative calls)"]
-    G -->|"P > 0.15 or timeout/error"| S2["Generative AUDIT (System-2)"]
+flowchart TD
+    P["Proposed calls and context"] -->|"Within budget"| G["System-1 gate"]
+    G -->|"All scores at or below 0.15"| PASS["Fast pass without a generative call"]
+    G -->|"Any score above 0.15 or gate failure"| S2["System-2 audit"]
     P -->|"Over budget"| S2
     S2 -->|"No violation or written exception"| PASS2["Forward original calls"]
-    S2 -->|"Violation (rule ID, call #, reason)"| RETRY["One-shot retry with rule feedback"]
+    S2 -->|"Violation found"| RETRY["One-shot retry with rule feedback"]
 ```
 
 ### How StepGuard uses System-1 across checks
