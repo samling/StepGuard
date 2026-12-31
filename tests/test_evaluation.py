@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from benchmarks.replay import report
+from benchmarks.replay import benchmark_routing, report
 from stepguard.config import AppConfig, SystemOneConfig
 from stepguard.proxy import StepGuardProxy
 from stepguard.storage import Storage
@@ -68,3 +68,12 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report(rows, {})["thresholds"], [])
         with self.assertRaises(ValueError):
             report(rows, {"1": "violation"})
+
+    async def test_routing_benchmark_is_deterministic_and_reports_kv_metrics(self):
+        first = await benchmark_routing(repeats=1)
+        second = await benchmark_routing(repeats=1)
+        self.assertEqual(first, second)
+        self.assertEqual(first["steps"], 16)
+        self.assertGreater(first["s1_calls"], 0)
+        self.assertIn("s2_cache_hit_rate", first)
+        self.assertEqual(len(first["per_step"]), 16)

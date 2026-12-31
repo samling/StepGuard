@@ -74,7 +74,7 @@
   .btn.active { background: var(--blue); color: #11111b; border-color: var(--blue); font-weight: 700; }
   .btn.danger { color: var(--red); border-color: rgba(243,139,168,0.35); }
   .btn.danger:hover { background: rgba(243,139,168,0.14); }
-  main { max-width: 1480px; margin: 0 auto; padding: 18px 20px 48px; }
+  main { width: 100%; padding: 18px 20px 48px; }
   .tab { display: none; }
   .tab.active { display: block; }
 
@@ -83,7 +83,25 @@
     background: var(--surface0); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
   }
   .kpis .card { padding: 11px 12px; min-width: 0; }
-  .kpi-label { font-size: 10.5px; color: var(--subtext); text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-label { font-size: 10.5px; color: var(--subtext); text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .kpi-label .kpi-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tip-mark {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 1px solid var(--surface2); color: var(--subtext);
+    font-size: 9.5px; font-weight: 700; line-height: 1; flex: none;
+  }
+  .kpis .card[data-tip] { cursor: help; }
+  .kpis .card[data-tip]:hover .tip-mark { border-color: var(--blue); color: var(--blue); }
+  th[data-tip] { text-decoration: underline dotted rgba(166,173,200,0.35); text-underline-offset: 3px; }
+  .ui-tooltip {
+    position: fixed; z-index: 70; pointer-events: none;
+    background: rgba(17,17,27,0.98); border: 1px solid var(--surface2); border-radius: 8px;
+    padding: 8px 11px; font-size: 12px; color: var(--text); line-height: 1.45;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.48); max-width: min(360px, calc(100vw - 24px));
+    white-space: pre-line;
+  }
+  .ui-tooltip[hidden] { display: none; }
   .kpi-val { font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.2; }
   .kpi-sub { font-size: 11px; color: var(--subtext); margin-top: 4px; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   @media (max-width: 1120px) { .kpis { grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); } }
@@ -114,12 +132,23 @@
     text-transform: uppercase; letter-spacing: 0.03em; padding: 8px 10px;
     border-bottom: 1px solid var(--border); white-space: nowrap;
   }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--text); }
+  th.sortable::after { content: " ↕"; opacity: 0.35; font-size: 10px; }
+  th.sortable.sort-asc { color: var(--blue); }
+  th.sortable.sort-asc::after { content: " ▲"; opacity: 1; }
+  th.sortable.sort-desc { color: var(--blue); }
+  th.sortable.sort-desc::after { content: " ▼"; opacity: 1; }
   td { padding: 8px 10px; border-bottom: 1px solid rgba(49,50,68,0.6); vertical-align: top; }
   tbody tr.clickable { cursor: pointer; }
   tbody tr.clickable:hover { background: rgba(137,180,250,0.06); }
   .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .mono { font-family: var(--mono); font-size: 12px; }
   .trunc { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tab-live th, #tab-live td { padding: 7px 8px; }
+  #tab-live td.trunc { max-width: clamp(160px, 18vw, 380px); }
+  #tab-live td.mono { overflow-wrap: anywhere; }
+  #tab-live td[data-label="Time"], #tab-live td.num { overflow-wrap: normal; white-space: nowrap; }
 
   .badge {
     display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px;
@@ -136,7 +165,8 @@
   .b-s1s2 { background: rgba(250,179,135,0.16); color: var(--peach); border: 1px solid rgba(250,179,135,0.32); }
   .b-s2 { background: rgba(137,180,250,0.16); color: var(--blue); border: 1px solid rgba(137,180,250,0.32); }
 
-  .split { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
+  .split { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .split > * { min-width: 0; }
   @media (max-width: 980px) { .split { grid-template-columns: 1fr; } }
   .sess-list { max-height: 74vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
   .sess-item {
@@ -403,7 +433,7 @@
         <label style="font-size:12px;color:var(--subtext);display:flex;align-items:center;gap:5px;margin-left:10px">
           <input type="checkbox" id="live-refused-only" /> Refused only
         </label>
-        <select id="live-tier" aria-label="Filter live checks by tier">
+        <select id="live-tier" aria-label="Filter live checks by tier" data-tip="Filter by execution tier:&#10;• Local: 0 ms deterministic pass&#10;• System-1: fast decision gate (/v1/systemone)&#10;• S1 → S2: escalated or decoupled to System-2&#10;• System-2: direct generative classifier">
           <option value="">All tiers</option>
           <option value="local">Local (0ms)</option>
           <option value="s1">System-1</option>
@@ -420,13 +450,24 @@
       </div>
       <div style="overflow-x:auto">
         <table>
-          <thead>
+          <thead id="live-thead">
             <tr>
-              <th>Time</th><th>Status</th><th>Tier</th><th>Client</th><th>Model</th><th>Session</th><th>Skill</th>
-              <th class="num">Step</th><th>Calls / Answer</th><th>Rule source</th><th class="num">Check</th><th class="num">Hidden tok</th>
+              <th class="sortable sort-desc" data-sort-table="live" data-sort-key="created_at" data-sort-dir="desc" data-tip="When this step check completed.">Time</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="status" data-sort-dir="asc" data-tip="Outcome: PASS, REFUSED (held &amp; retried), OVERRULED (model repeated refused call), ANSWER HELD, or ERR.">Status</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="tier" data-sort-dir="asc" data-tip="Execution tier:&#10;• Local: 0 ms (no applicable rules)&#10;• System-1: fast decision gate (/v1/systemone)&#10;• S1 → S2: escalated or decoupled to System-2&#10;• System-2: direct generative classifier">Tier</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="client" data-sort-dir="asc" data-tip="HTTP client User-Agent that sent the request.">Client</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="model" data-sort-dir="asc" data-tip="Main upstream model requested by the client.">Model</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="session" data-sort-dir="asc" data-tip="Conversation session label derived from the initial user prompt.">Session</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="skill" data-sort-dir="asc" data-tip="Skill(s) associated with rules that fired on this step.">Skill</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="step" data-sort-dir="desc" data-tip="1-based tool-call step number within the session.">Step</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="calls" data-sort-dir="asc" data-tip="Proposed tool call(s) or held final answer checked on this step.">Calls / Answer</th>
+              <th class="sortable" data-sort-table="live" data-sort-key="rule_source" data-sort-dir="asc" data-tip="Origin (system, user, skill, reference) of any violated rule.">Rule source</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="check_ms" data-sort-dir="desc" data-tip="StepGuard verification latency only (System-1 and/or System-2 checks).">Check</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="total_ms" data-sort-dir="desc" data-tip="End-to-end step duration including main model generation, StepGuard check, and any hidden retry.">Total</th>
+              <th class="sortable num" data-sort-table="live" data-sort-key="hidden" data-sort-dir="desc" data-tip="Extra completion tokens spent on a hidden retry when StepGuard refused the first attempt.">Hidden tok</th>
             </tr>
           </thead>
-          <tbody id="live-tbody"><tr><td colspan="12" class="empty">Waiting for live checks…</td></tr></tbody>
+          <tbody id="live-tbody"><tr><td colspan="13" class="empty">Waiting for live checks…</td></tr></tbody>
         </table>
       </div>
       <div class="pager" id="live-pager"></div>
@@ -439,7 +480,7 @@
       <input type="search" id="sess-search" placeholder="Search sessions, prompts, models…" style="min-width:260px" />
       <input type="search" id="rule-filter" placeholder="Filter traces by rule text…" style="min-width:260px" />
       <input type="search" id="trace-skill" aria-label="Filter refusals by skill" placeholder="Exact skill name…" />
-      <select id="trace-tier" aria-label="Filter traces by check tier">
+      <select id="trace-tier" aria-label="Filter traces by check tier" data-tip="Filter by execution tier:&#10;• Local: 0 ms deterministic pass&#10;• System-1: fast decision gate (/v1/systemone)&#10;• S1 → S2: escalated or decoupled to System-2&#10;• System-2: direct generative classifier">
         <option value="">All tiers</option>
         <option value="local">Local (0ms)</option>
         <option value="s1">System-1</option>
@@ -490,7 +531,7 @@
           <option value="">All sources including legacy</option>
         </select>
         <select id="cache-skill" aria-label="Skill"><option value="">All skills</option></select>
-        <select id="cache-kind">
+        <select id="cache-kind" data-tip="Static rule extractor kind:&#10;• orders: before/after prerequisite &amp; follow-up rules&#10;• wanted: dedicated tool preferred over shell&#10;• intervals: periodic every-N-calls rules&#10;• time: confirms standing gate vs general prose&#10;• first: files required right after loading a guide">
           <option value="">All kinds</option>
           <option value="orders">orders</option>
           <option value="wanted">wanted</option>
@@ -540,6 +581,7 @@
 </dialog>
 
 <div id="chart-tooltip" class="chart-tooltip" role="tooltip" hidden></div>
+<div id="ui-tooltip" class="ui-tooltip" role="tooltip" hidden></div>
 
 <!-- TRACE DETAIL DRAWER -->
 <div class="drawer-backdrop" id="drawer-bg">
@@ -565,6 +607,8 @@ const state = {
   tier_filter: "",
   only_refused: false,
   liveEvents: [],
+  topRules: { rules: [], bySkill: false },
+  cacheEntries: [],
   liveClearedAt: 0,
   live_page: 0,
   live_page_size: 50,
@@ -575,6 +619,85 @@ const state = {
   auto_refresh: true,
   sseConnected: null,
 };
+
+const sortState = {
+  live: { key: "created_at", dir: "desc" },
+  rules: { key: "fires", dir: "desc" },
+  cache: { key: "hits", dir: "desc" },
+};
+
+function toggleSort(table, key, defaultDir = "asc") {
+  const cur = sortState[table];
+  if (!cur) return;
+  if (cur.key === key) {
+    cur.dir = cur.dir === "asc" ? "desc" : "asc";
+  } else {
+    cur.key = key;
+    cur.dir = defaultDir;
+  }
+}
+
+function sortItems(items, spec, getters) {
+  const get = getters[spec.key];
+  if (!get) return items;
+  const mul = spec.dir === "asc" ? 1 : -1;
+  return [...items].sort((a, b) => {
+    const av = get(a), bv = get(b);
+    const aEmpty = av == null || av === "";
+    const bEmpty = bv == null || bv === "";
+    if (aEmpty && bEmpty) return 0;
+    if (aEmpty) return 1;
+    if (bEmpty) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * mul;
+    return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * mul;
+  });
+}
+
+function sortHeader(table, key, label, { num = false, dir = "asc", title = "" } = {}) {
+  const cur = sortState[table];
+  const cls = ["sortable", num ? "num" : "", cur.key === key ? (cur.dir === "asc" ? "sort-asc" : "sort-desc") : ""].filter(Boolean).join(" ");
+  const aria = cur.key === key ? (cur.dir === "asc" ? "ascending" : "descending") : "none";
+  return `<th class="${cls}" data-sort-table="${table}" data-sort-key="${key}" data-sort-dir="${dir}" aria-sort="${aria}"${title ? ` data-tip="${esc(title)}"` : ""}>${label}</th>`;
+}
+
+function sortDomTable(th) {
+  const table = th.closest("table");
+  const tbody = table?.querySelector("tbody");
+  if (!tbody) return;
+  const col = [...th.parentElement.children].indexOf(th);
+  const nextDir = th.classList.contains("sort-asc") ? "desc" : th.classList.contains("sort-desc") ? "asc" : (th.dataset.sortDir || "asc");
+  th.parentElement.querySelectorAll("th.sortable").forEach((el) => {
+    el.classList.remove("sort-asc", "sort-desc");
+    el.setAttribute("aria-sort", "none");
+  });
+  th.classList.add(nextDir === "asc" ? "sort-asc" : "sort-desc");
+  th.setAttribute("aria-sort", nextDir === "asc" ? "ascending" : "descending");
+  const isNum = th.classList.contains("num");
+  const mul = nextDir === "asc" ? 1 : -1;
+  const parseCell = (td) => {
+    if (!td) return "";
+    if (td.dataset.sortVal !== undefined) return td.dataset.sortVal === "" ? "" : (isNum ? Number(td.dataset.sortVal) : td.dataset.sortVal);
+    const txt = td.textContent.trim();
+    if (!txt || txt === "—") return "";
+    if (isNum) {
+      const m = txt.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+      if (m) return Number(m[0]) * (txt.endsWith("s") && !txt.endsWith("ms") ? 1000 : 1);
+    }
+    return txt;
+  };
+  const rows = [...tbody.querySelectorAll("tr")];
+  rows.sort((a, b) => {
+    const av = parseCell(a.children[col]), bv = parseCell(b.children[col]);
+    const aEmpty = av === "" || Number.isNaN(av);
+    const bEmpty = bv === "" || Number.isNaN(bv);
+    if (aEmpty && bEmpty) return 0;
+    if (aEmpty) return 1;
+    if (bEmpty) return -1;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * mul;
+    return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * mul;
+  });
+  tbody.replaceChildren(...rows);
+}
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtNum = (n) => Number(n || 0).toLocaleString();
@@ -625,12 +748,12 @@ function triggerDownload(dataset, format, extra = {}) {
 }
 
 function badgeFor(r) {
-  if (r.error) return `<span class="badge b-err">ERR: ${esc(r.error)}</span>`;
-  if (r.kind === "passthrough") return `<span class="badge b-dim">PASS-THRU</span>`;
-  if (r.broken_count > 0 && r.overruled) return `<span class="badge b-over">OVERRULED</span>`;
-  if (r.broken_count > 0 && r.kind === "answer") return `<span class="badge b-ans">ANSWER HELD</span>`;
-  if (r.broken_count > 0) return `<span class="badge b-ref">REFUSED (${r.broken_count})</span>`;
-  return `<span class="badge b-pass">PASS</span>`;
+  if (r.error) return `<span class="badge b-err" data-tip="Check or upstream error; StepGuard fails open so clients do not stall.">ERR: ${esc(r.error)}</span>`;
+  if (r.kind === "passthrough") return `<span class="badge b-dim" data-tip="Request bypassed step checking (step_check disabled for this route/model).">PASS-THRU</span>`;
+  if (r.broken_count > 0 && r.overruled) return `<span class="badge b-over" data-tip="Model repeated the same refused tool call on retry, overriding StepGuard. Allowed through and suppressed for this call in the current task.">OVERRULED</span>`;
+  if (r.broken_count > 0 && r.kind === "answer") return `<span class="badge b-ans" data-tip="Final answer was held because a required guide/reference file was still unread; model retried.">ANSWER HELD</span>`;
+  if (r.broken_count > 0) return `<span class="badge b-ref" data-tip="Step violated ${r.broken_count} instruction(s). StepGuard held it and ran a hidden one-shot retry with rule feedback.">REFUSED (${r.broken_count})</span>`;
+  return `<span class="badge b-pass" data-tip="Step followed all checked instructions and was forwarded immediately.">PASS</span>`;
 }
 
 function routeBudget(ev) {
@@ -664,19 +787,19 @@ function tierBadge(r, hideEmpty = false) {
   const tier = r.check_tier || "";
   const tip = tierSummaryText(r);
   if (tier === "local") {
-    return `<span class="badge b-local" title="Zero-LLM deterministic pass (no candidate rules governed this step)">Local</span>`;
+    return `<span class="badge b-local" data-tip="Zero-LLM deterministic pass (no candidate rules governed this step).">Local</span>`;
   }
   if (tier === "s1") {
-    return `<span class="badge b-s1" title="${esc(tip || "Handled by System-1 fast gate (0 System-2 checks)")}">System-1</span>`;
+    return `<span class="badge b-s1" data-tip="${esc(tip || "Handled by System-1 fast bidirectional decision gate (0 System-2 generative calls).")}">System-1</span>`;
   }
   if (tier === "s1_to_s2") {
-    return `<span class="badge b-s1s2" title="${esc(tip || "System-1 escalated to System-2 generative classifier")}">S1 → S2</span>`;
+    return `<span class="badge b-s1s2" data-tip="${esc(tip || "System-1 flagged/uncertain or decoupled; verified by System-2 generative classifier.")}">S1 → S2</span>`;
   }
   if (tier === "s2") {
-    return `<span class="badge b-s2" title="${esc(tip || "Handled directly by System-2 generative classifier")}">System-2</span>`;
+    return `<span class="badge b-s2" data-tip="${esc(tip || "Handled directly by System-2 generative classifier (System-1 bypassed or disabled).")}">System-2</span>`;
   }
   if (hideEmpty) return "";
-  return `<span class="badge b-dim" title="No tier recorded (legacy trace or passthrough)">—</span>`;
+  return `<span class="badge b-dim" data-tip="No tier recorded (legacy trace or passthrough).">—</span>`;
 }
 
 function renderTierBreakdown(t) {
@@ -703,13 +826,13 @@ function renderTierBreakdown(t) {
     ${bypassed.map(ev => `<div>${esc(ev.hook)} skipped System-1 · ${esc(routeBudget(ev))}</div>`).join("")}
     ${details.shadow ? `<div>Shadow audit · ${esc(details.shadow.outcome)} · ${fmtMs(details.shadow.ms)} · ${fmtNum(details.shadow.prompt_tokens)} input tokens</div>` : ""}
     ${s1.length ? `<table>
-      <thead><tr><th>System-1 Hook</th><th>Outcome</th><th>Signal</th><th class="num">Prompt Tok</th><th class="num">Latency</th></tr></thead>
+      <thead><tr><th class="sortable" data-sort-dom="1">System-1 Hook</th><th class="sortable" data-sort-dom="1">Outcome</th><th class="sortable" data-sort-dom="1">Signal</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Prompt Tok</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Latency</th></tr></thead>
       <tbody>${s1.map((ev) => `<tr>
         <td class="mono" data-label="System-1 Hook">${esc(ev.hook || "—")}</td>
         <td data-label="Outcome"><span class="badge ${outcomeClass(ev.outcome)}">${esc(ev.outcome || "—")}</span></td>
         <td class="mono" data-label="Signal">${esc(formatSignal(ev))}</td>
-        <td class="num" data-label="Prompt Tok">${ev.prompt_tokens != null ? fmtNum(ev.prompt_tokens) : "—"}</td>
-        <td class="num" data-label="Latency">${ev.ms != null ? fmtMs(ev.ms) : "—"}</td>
+        <td class="num" data-label="Prompt Tok" data-sort-val="${ev.prompt_tokens ?? ""}">${ev.prompt_tokens != null ? fmtNum(ev.prompt_tokens) : "—"}</td>
+        <td class="num" data-label="Latency" data-sort-val="${ev.ms ?? ""}">${ev.ms != null ? fmtMs(ev.ms) : "—"}</td>
       </tr>`).join("")}</tbody>
     </table>` : ""}
     ${s2.length ? `<div style="font-size:12px;color:var(--subtext);margin-top:6px">System-2 generative checks run: <span class="mono" style="color:var(--blue)">${esc(s2.join(", "))}</span></div>` : ""}`;
@@ -832,22 +955,46 @@ function renderKPIs(s) {
   tierParts.push(`${fmtNum(tiers.s1)} S1`, `${fmtNum(tiers.s1_to_s2)} S1→S2`, `${fmtNum(tiers.s2)} S2`);
   const tierSub = (s1Gated || tiers.s2 || tiers.local) ? tierParts.join(" · ") : "No tier-tracked checks yet";
   const cards = [
-    { label: "Checked Steps", val: fmtNum(s.checked_steps), sub: `${fmtNum(s.total_requests)} total · ${fmtNum(s.errors)} errors`, color: "var(--blue)" },
-    { label: "System-1 Fast-Pass", val: tierVal, sub: tierSub, color: "var(--teal)" },
-    { label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} held`, color: "var(--red)" },
-    { label: "Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)" },
-    { label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p95 ${fmtMs(s.check_ms.p95)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)" },
-    { label: "Cache Entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} active`, color: "var(--green)" },
-    { label: "Tokens (Main / Hid / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hid ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)" },
+    {
+      label: "Checked Steps", val: fmtNum(s.checked_steps), sub: `${fmtNum(s.total_requests)} total · ${fmtNum(s.errors)} errors`, color: "var(--blue)",
+      tip: "Tool-call steps and held answers evaluated by StepGuard in this window (excluding passthroughs).",
+    },
+    {
+      label: "System-1 Fast-Pass", val: tierVal, sub: tierSub, color: "var(--teal)",
+      tip: "Share of System-1 gated steps that cleared cleanly with zero System-2 generative calls.\n• Local: 0 ms deterministic pass (no applicable rules)\n• S1: fast bidirectional decision gate (/v1/systemone)\n• S1→S2: escalated or decoupled to System-2\n• S2: routed directly to the System-2 generative classifier (e.g. over token budget)",
+    },
+    {
+      label: "Refusal Rate", val: fmtPct(s.refusal_rate), sub: `${fmtNum(s.refused)} refused · ${fmtNum(s.answer_holds)} held`, color: "var(--red)",
+      tip: "Share of checked steps where StepGuard caught an instruction violation, held the call or answer, and ran a hidden one-shot retry with rule feedback.",
+    },
+    {
+      label: "Override Rate", val: fmtPct(s.overrule_rate), sub: `${fmtNum(s.overruled)} of ${fmtNum(s.refused)} refusals`, color: "var(--yellow)",
+      tip: "Share of refused steps where the model deliberately repeated the exact same tool call and arguments on retry. StepGuard respects that decision, lets it proceed, and suppresses the rule for that call in the current task. High override rates can signal a noisy or overly strict rule.",
+    },
+    {
+      label: "Check Latency (p50)", val: fmtMs(s.check_ms.p50), sub: `p95 ${fmtMs(s.check_ms.p95)} · max ${fmtMs(s.check_ms.max)}`, color: "var(--teal)",
+      tip: "Median time StepGuard spent verifying a step (System-1 and/or System-2 checks, excluding main model generation). p95 and max show tail latency.",
+    },
+    {
+      label: "Cache Entries", val: fmtNum(s.cache.size - s.cache.legacy), sub: `hit ${fmtPct(s.cache.window_hit_rate ?? s.cache.hit_rate)} · ${fmtNum(s.cache.current_non_empty)} active`, color: "var(--green)",
+      tip: "Static per-line rule classifications (orders, wanted, intervals, time, first) cached in SQLite so known prompt/skill lines aren't re-classified on every turn.",
+    },
+    {
+      label: "Tokens (Main / Hid / Cls)", val: fmtNum(s.tokens.main_completion), sub: `hid ${fmtNum(s.tokens.hidden_retry)} (${hiddenPct}) · cls ${fmtNum(s.tokens.classifier_prompt + s.tokens.classifier_completion)}`, color: "var(--mauve)",
+      tip: "Main: completion tokens returned to the client.\nHid: hidden retry completion tokens spent redoing refused steps.\nCls: prompt + completion tokens used by the System-2 generative classifier.",
+    },
   ];
   const shadow = s.shadow;
   if (shadow && (shadow.clear || shadow.flagged || shadow.errors)) {
-    cards.push({ label: "Shadow Audits", val: fmtNum(shadow.clear + shadow.flagged),
-      sub: `${fmtNum(shadow.flagged)} flagged · ${fmtNum(shadow.errors)} errors`, color: "var(--blue)" });
+    cards.push({
+      label: "Shadow Audits", val: fmtNum(shadow.clear + shadow.flagged),
+      sub: `${fmtNum(shadow.flagged)} flagged · ${fmtNum(shadow.errors)} errors`, color: "var(--blue)",
+      tip: "Background System-2 audits sampled on System-1 fast-passes to measure System-1 agreement without adding latency to live requests.",
+    });
   }
   document.getElementById("kpi-grid").innerHTML = cards.map((c) => `
-    <div class="card">
-      <div class="kpi-label">${c.label}</div>
+    <div class="card" data-tip="${esc(c.tip)}" tabindex="0">
+      <div class="kpi-label"><span class="kpi-title">${c.label}</span><span class="tip-mark" aria-hidden="true">?</span></div>
       <div class="kpi-val" style="color:${c.color}">${c.val}</div>
       <div class="kpi-sub">${c.sub}</div>
     </div>`).join("");
@@ -1069,15 +1216,40 @@ function renderRuleHit(t, line) {
   }).join("")}</div>`;
 }
 
+const RULE_SORT_GETTERS = {
+  skill: (r) => r.skill || "",
+  source: (r) => `${r.source_type || ""} ${r.source_path || ""} ${r.version || ""}`.trim(),
+  rule: (r) => r.rule || "",
+  fires: (r) => Number(r.fires || 0),
+  obeyed: (r) => Number(r.obeyed || 0),
+  overruled: (r) => Number(r.overruled || 0),
+  overrule_rate: (r) => Number(r.overrule_rate || 0),
+  avg_check_ms: (r) => Number(r.avg_check_ms || 0),
+  hidden_tokens: (r) => Number(r.hidden_tokens || 0),
+  classifier: (r) => ["legacy", "manual"].includes(r.source_type) ? null : Number(r.source_classifier_tokens || 0),
+};
+
 function renderTopRules(rules, bySkill) {
+  state.topRules = { rules, bySkill };
   const wrap = document.getElementById("rules-wrap");
   if (!rules.length) {
     wrap.innerHTML = `<div class="empty">${bySkill ? "No refusals have a skill in this window. To label an older refusal, open Sessions &amp; Traces and select Assign skill." : "No refusals in this window."}</div>`;
     return;
   }
+  const sorted = sortItems(rules, sortState.rules, RULE_SORT_GETTERS);
   wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Skill</th>${bySkill ? "" : "<th>Source</th><th>Instruction Line</th>"}<th class="num">Fires</th><th class="num">Obeyed</th><th class="num">Overruled</th><th class="num">Overrule %</th><th class="num">Avg Check</th><th class="num" title="All hidden retry tokens on matching traces">Hidden Tok</th><th class="num" title="Calls and tokens for this source on matching traces. Several rules can share a source.">Classifier</th></tr></thead>
-    <tbody>${rules.map((r) => `
+    <thead><tr>
+      ${sortHeader("rules", "skill", "Skill", { title: "Skill associated with this rule (if loaded from a skill guide or manual label)." })}
+      ${bySkill ? "" : `${sortHeader("rules", "source", "Source", { title: "Origin of the instruction (system, developer, user, skill, reference, or legacy)." })}${sortHeader("rules", "rule", "Instruction Line", { title: "Exact instruction line that triggered the refusal." })}`}
+      ${sortHeader("rules", "fires", "Fires", { num: true, dir: "desc", title: "Total refusals triggered by this instruction in the selected window." })}
+      ${sortHeader("rules", "obeyed", "Obeyed", { num: true, dir: "desc", title: "Refusals where the model changed its tool call on retry to follow the rule." })}
+      ${sortHeader("rules", "overruled", "Overruled", { num: true, dir: "desc", title: "Refusals where the model repeated the exact same tool call on retry, overriding StepGuard." })}
+      ${sortHeader("rules", "overrule_rate", "Overrule %", { num: true, dir: "desc", title: "Overruled ÷ Fires. A high rate often signals a noisy or overly strict rule." })}
+      ${sortHeader("rules", "avg_check_ms", "Avg Check", { num: true, dir: "desc", title: "Average StepGuard check latency on steps where this rule fired." })}
+      ${sortHeader("rules", "hidden_tokens", "Hidden Tok", { num: true, dir: "desc", title: "All hidden retry completion tokens spent on matching traces." })}
+      ${sortHeader("rules", "classifier", "Classifier", { num: true, dir: "desc", title: "System-2 calls and tokens attributed to this source on matching traces. Several rules can share a source." })}
+    </tr></thead>
+    <tbody>${sorted.map((r) => `
       <tr class="clickable" data-rule="${esc(r.rule)}" data-skill="${esc(r.skill)}">
         <td data-label="Skill">${renderSkillCell(r)}</td>
         ${bySkill ? "" : `
@@ -1094,7 +1266,7 @@ function renderTopRules(rules, bySkill) {
     </tbody></table></div>`;
   wrap.querySelectorAll("tr[data-rule]").forEach((tr, i) => {
     tr.addEventListener("click", () => {
-      const source = rules[i];
+      const source = sorted[i];
       state.source_id = source.source_id || "";
       const chip = document.getElementById("trace-source");
       chip.hidden = !state.source_id;
@@ -1119,6 +1291,7 @@ document.getElementById("favicon-link").href = api("/favicon.svg");
 
 const intervalSelect = document.getElementById("refresh-interval");
 const intervalKey = `stepguard:${BASE}:refresh-interval`;
+const tabKey = `stepguard:${BASE}:active-tab`;
 try {
   const saved = localStorage.getItem(intervalKey);
   if ([...intervalSelect.options].some(o => o.value === saved)) intervalSelect.value = saved;
@@ -1348,6 +1521,45 @@ function renderCacheControls(filters, data) {
   return traceOnly.get(skill);
 }
 
+const CACHE_SORT_GETTERS = {
+  skill: (e) => (e.skills && e.skills.length ? e.skills.join(", ") : e.skill || ""),
+  source: (e) => `${e.source_type || ""} ${e.source_path || ""} ${e.version || ""}`.trim(),
+  kind: (e) => e.kind || "",
+  preview: (e) => e.preview || e.key || "",
+  value: (e) => JSON.stringify(e.value ?? ""),
+  hits: (e) => Number(e.hits || 0),
+  last_used: (e) => Number(e.last_used || 0),
+};
+
+function renderCacheTable() {
+  const wrap = document.getElementById("cache-table-wrap");
+  const sorted = sortItems(state.cacheEntries, sortState.cache, CACHE_SORT_GETTERS);
+  wrap.innerHTML = `<div style="overflow-x:auto"><table>
+    <thead><tr>
+      ${sortHeader("cache", "skill", "Skill", { title: "Skill(s) linked to this cached rule classification." })}
+      ${sortHeader("cache", "source", "Source / Version", { title: "Origin (system, developer, user, skill, reference, legacy) and content hash." })}
+      ${sortHeader("cache", "kind", "Kind", { title: "Rule extractor kind:\n• orders: before/after prerequisites & follow-ups\n• wanted: dedicated tool preferred over shell\n• intervals: every-N-calls periodic rules\n• time: confirms standing gate vs general prose\n• first: files required right after loading a guide" })}
+      ${sortHeader("cache", "preview", "Instruction Preview", { title: "Normalized instruction line that was classified and cached." })}
+      ${sortHeader("cache", "value", "Cached Classification", { title: "Stored JSON result from the classifier ([] or {} means no actionable rule found)." })}
+      ${sortHeader("cache", "hits", "Hits", { num: true, dir: "desc", title: "Times this cached entry was reused without re-calling the classifier." })}
+      ${sortHeader("cache", "last_used", "Last used", { dir: "desc", title: "Most recent timestamp when a step looked up this cache entry." })}
+      <th></th>
+    </tr></thead>
+    <tbody>${sorted.map((e) => `
+      <tr>
+        <td data-label="Skill">${renderSkillCell(e)}</td>
+        <td data-label="Source / Version">${renderSource(e, true, false)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
+        <td data-label="Kind"><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
+        <td class="mono" data-label="Instruction Preview" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
+        <td class="mono" data-label="Cached Classification" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
+        <td class="num" data-label="Hits">${fmtNum(e.hits)}</td>
+        <td data-label="Last used">${fmtDateTime(e.last_used) || "—"}</td>
+        <td class="num" data-label="Action"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
+      </tr>`).join("")}
+    </tbody></table></div>`;
+  wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
+}
+
 async function loadCache() {
   const request = ++cacheRequest;
   const filters = cacheFilters();
@@ -1365,6 +1577,7 @@ async function loadCache() {
   document.getElementById("cache-summary").textContent =
     `${data.entries.length} shown · ${fmtNum(st.size - st.legacy)} current · ${fmtNum(st.legacy)} legacy (inactive) · ${fmtNum(st.size)} / ${fmtNum(st.capacity)} stored · hit rate ${fmtPct(st.hit_rate)}`;
   const wrap = document.getElementById("cache-table-wrap");
+  state.cacheEntries = data.entries || [];
   if (trace && !data.entries.length) {
     const explanation = trace.source_type === "catalog"
       ? "StepGuard asked the model to load this skill. That check uses the catalog description and does not cache the guide."
@@ -1381,21 +1594,7 @@ async function loadCache() {
       " Clear <strong>Non-empty rules only</strong> to include lines where the classifier found no rule." : ""}</div>`;
     return;
   }
-  wrap.innerHTML = `<div style="overflow-x:auto"><table>
-    <thead><tr><th>Skill</th><th>Source / Version</th><th>Kind</th><th>Instruction Preview</th><th>Cached Classification</th><th class="num">Hits</th><th>Last used</th><th></th></tr></thead>
-    <tbody>${data.entries.map((e) => `
-      <tr>
-        <td data-label="Skill">${renderSkillCell(e)}</td>
-        <td data-label="Source / Version">${renderSource(e, true, false)}${e.source_type === "legacy" ? assignButton(`cache/${encodeURIComponent(e.key)}`, e.preview || e.key, e.skill) : ""}</td>
-        <td data-label="Kind"><span class="badge b-dim">${esc(e.kind || "—")}</span></td>
-        <td class="mono" data-label="Instruction Preview" style="max-width:460px;word-break:break-word">${esc(e.preview || e.key)}</td>
-        <td class="mono" data-label="Cached Classification" style="max-width:440px;word-break:break-word;color:var(--teal)">${esc(JSON.stringify(e.value))}</td>
-        <td class="num" data-label="Hits">${fmtNum(e.hits)}</td>
-        <td data-label="Last used">${fmtDateTime(e.last_used) || "—"}</td>
-        <td class="num" data-label="Action"><button class="btn danger" style="padding:2px 8px;font-size:11px" data-key="${esc(e.key)}">${e.source_type === "legacy" ? "Remove" : "Invalidate"}</button></td>
-      </tr>`).join("")}
-    </tbody></table></div>`;
-  wrap.querySelectorAll("[data-key]").forEach(btn => btn.addEventListener("click", () => invalidateKey(btn.dataset.key)));
+  renderCacheTable();
 }
 
 async function invalidateKey(key) {
@@ -1485,7 +1684,7 @@ async function openTrace(id) {
     ${t.broken_lines?.length ? `<h4>Ignored Instructions</h4>` + t.broken_lines.map(l => renderRuleHit(t, l)).join("") : ""}
     ${renderTierBreakdown(t)}
     ${t.classifier_sources?.length ? `<h4>Classifier usage by source</h4>
-      <table><thead><tr><th>Source</th><th class="num">Calls</th><th class="num">Input</th><th class="num">Cached</th><th class="num">Output</th></tr></thead>
+      <table><thead><tr><th class="sortable" data-sort-dom="1">Source</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Calls</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Input</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Cached</th><th class="sortable num" data-sort-dom="1" data-sort-dir="desc">Output</th></tr></thead>
       <tbody>${t.classifier_sources.map(u => `<tr><td data-label="Source">${renderSource(u)}</td><td class="num" data-label="Calls">${fmtNum(u.calls)}</td>
         <td class="num" data-label="Input">${fmtNum(u.prompt_tokens)}</td><td class="num" data-label="Cached">${fmtNum(u.cached_tokens)}</td>
         <td class="num" data-label="Output">${fmtNum(u.completion_tokens)}</td></tr>`).join("")}</tbody></table>` : ""}
@@ -1497,10 +1696,36 @@ async function openTrace(id) {
   document.getElementById("drawer-bg").classList.add("open");
 }
 
+const LIVE_SORT_GETTERS = {
+  created_at: (r) => Number(r.created_at || 0),
+  status: (r) => r.error ? "error" : r.kind === "passthrough" ? "passthrough" : r.broken_count > 0 ? (r.overruled ? "overruled" : r.kind === "answer" ? "answer_held" : `refused_${r.broken_count}`) : "pass",
+  tier: (r) => r.check_tier || "",
+  client: (r) => r.client || "",
+  model: (r) => r.model || "",
+  session: (r) => r.session_label || "",
+  skill: (r) => ruleSkills(r).join(", "),
+  step: (r) => Number(r.step_num || 0),
+  calls: (r) => r.kind === "answer" ? "ANSWER" : (r.calls || []).map((c) => c[0]).join(", "),
+  rule_source: (r) => (r.broken_lines || []).flatMap((line) => (r.rule_sources?.[line] || []).map((s) => `${s.source_type || ""} ${s.skill || ""} ${s.source_path || ""}`.trim())).join(", "),
+  check_ms: (r) => Number(r.check_ms || 0),
+  total_ms: (r) => Number(r.total_ms || 0),
+  hidden: (r) => Number(r.hidden_retry_tokens || 0),
+};
+
 function renderLiveTable() {
   const onlyRef = document.getElementById("live-refused-only").checked;
   const tierVal = document.getElementById("live-tier").value;
-  const rows = state.liveEvents.filter((e) => (!onlyRef || e.broken_count > 0) && (!tierVal || e.check_tier === tierVal));
+  const filtered = state.liveEvents.filter((e) => (!onlyRef || e.broken_count > 0) && (!tierVal || e.check_tier === tierVal));
+  const rows = sortItems(filtered, sortState.live, LIVE_SORT_GETTERS);
+  const thead = document.getElementById("live-thead");
+  if (thead) {
+    thead.querySelectorAll("th[data-sort-key]").forEach((th) => {
+      const active = th.dataset.sortKey === sortState.live.key;
+      th.classList.toggle("sort-asc", active && sortState.live.dir === "asc");
+      th.classList.toggle("sort-desc", active && sortState.live.dir === "desc");
+      th.setAttribute("aria-sort", active ? (sortState.live.dir === "asc" ? "ascending" : "descending") : "none");
+    });
+  }
   const pageSize = state.live_page_size;
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   if (state.live_page >= pages) state.live_page = pages - 1;
@@ -1509,7 +1734,7 @@ function renderLiveTable() {
   document.getElementById("live-count").textContent = String(state.liveEvents.length);
   const tb = document.getElementById("live-tbody");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="12" class="empty">Waiting for live checks…</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="13" class="empty">Waiting for live checks…</td></tr>`;
     renderPager("live-pager", 0, pageSize, 0, () => {});
     return;
   }
@@ -1527,6 +1752,7 @@ function renderLiveTable() {
       <td data-label="Rule source">${(r.broken_lines || []).map(line => r.rule_sources?.[line]?.length
         ? r.rule_sources[line].map(s => renderSource(s)).join("") : renderSource({})).join("") || "—"}</td>
       <td class="num" data-label="Check">${fmtMs(r.check_ms)}</td>
+      <td class="num" data-label="Total">${fmtMs(r.total_ms)}</td>
       <td class="num" data-label="Hidden tok">${r.hidden_retry_tokens ? "+" + fmtNum(r.hidden_retry_tokens) : "—"}</td>
     </tr>`).join("");
   renderPager("live-pager", start, pageSize, rows.length, (off) => {
@@ -1560,6 +1786,7 @@ async function loadLiveFeed() {
 
 function switchTab(tab) {
   state.tab = tab;
+  try { localStorage.setItem(tabKey, tab); } catch {}
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("active", s.id === `tab-${tab}`));
   refreshActive();
@@ -1607,6 +1834,74 @@ function connectSSE() {
     lbl.textContent = "reconnecting…";
   };
 }
+
+const uiTip = document.getElementById("ui-tooltip");
+let uiTipTarget = null;
+function placeUiTip(x, y) {
+  const pad = 12;
+  const rect = uiTip.getBoundingClientRect();
+  let left = x + pad;
+  let top = y + pad;
+  if (left + rect.width > window.innerWidth - 8) left = Math.max(8, x - rect.width - pad);
+  if (top + rect.height > window.innerHeight - 8) top = Math.max(8, y - rect.height - pad);
+  uiTip.style.left = `${left}px`;
+  uiTip.style.top = `${top}px`;
+}
+function showUiTip(el, x, y) {
+  const text = el?.dataset?.tip;
+  if (!text) return;
+  uiTipTarget = el;
+  uiTip.textContent = text;
+  uiTip.hidden = false;
+  placeUiTip(x, y);
+}
+function hideUiTip() {
+  uiTipTarget = null;
+  uiTip.hidden = true;
+}
+document.addEventListener("pointerover", (event) => {
+  const el = event.target.closest?.("[data-tip]");
+  if (!el) return;
+  showUiTip(el, event.clientX, event.clientY);
+});
+document.addEventListener("pointermove", (event) => {
+  if (!uiTipTarget || uiTip.hidden) return;
+  placeUiTip(event.clientX, event.clientY);
+});
+document.addEventListener("pointerout", (event) => {
+  if (!uiTipTarget) return;
+  const next = event.relatedTarget?.closest?.("[data-tip]");
+  if (next === uiTipTarget) return;
+  if (next) showUiTip(next, event.clientX, event.clientY);
+  else hideUiTip();
+});
+document.addEventListener("focusin", (event) => {
+  const el = event.target.closest?.("[data-tip]");
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  showUiTip(el, rect.left + Math.min(rect.width / 2, 120), rect.bottom);
+});
+document.addEventListener("focusout", () => hideUiTip());
+window.addEventListener("scroll", hideUiTip, true);
+
+document.addEventListener("click", (event) => {
+  const th = event.target.closest("th[data-sort-table], th[data-sort-dom]");
+  if (!th) return;
+  if (th.dataset.sortDom) {
+    sortDomTable(th);
+    return;
+  }
+  const { sortTable, sortKey, sortDir } = th.dataset;
+  toggleSort(sortTable, sortKey, sortDir || "asc");
+  if (sortTable === "live") {
+    state.live_page = 0;
+    renderLiveTable();
+  } else if (sortTable === "rules") {
+    renderTopRules(state.topRules.rules, state.topRules.bySkill);
+  } else if (sortTable === "cache") {
+    renderCacheTable();
+  }
+});
 
 document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 document.querySelectorAll("#window-pills button").forEach((b) => {
@@ -1774,10 +2069,23 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) autoRefresh();
 });
 
-// Preload recent traces into the live feed on page load so it isn't empty on refresh.
-loadLiveFeed().catch(() => {});
+let initialTab = "overview";
+try {
+  const savedTab = localStorage.getItem(tabKey);
+  if (savedTab && [...document.querySelectorAll("#tabs button")].some((b) => b.dataset.tab === savedTab)) {
+    initialTab = savedTab;
+  }
+} catch {}
 
-Promise.resolve(loadOverview()).then(touchUpdated).catch(() => {});
+if (initialTab !== "live") {
+  // Preload recent traces into the live feed on page load so it isn't empty when switching tabs.
+  loadLiveFeed().catch(() => {});
+}
+if (initialTab !== "overview") {
+  // Populate route/model/client filter facets even when restoring directly onto another tab.
+  loadOverview().catch(() => {});
+}
+switchTab(initialTab);
 connectSSE();
 </script>
 </body>
